@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+.venv/
+
+# Build output and caches
+dist/
+__pycache__/
+*.pyc
+*.tsbuildinfo
+
+# Logs and local tool state
+*.log
+eval_probe.json
+.master/
+
+# Local environment
+.env
+.env.*
+!.env.example

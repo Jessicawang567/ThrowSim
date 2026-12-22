@@ -102,6 +102,13 @@ CM_ALPHA_PER_DEG    = -3.0e-6  # restoring (very small; gyro-stiffened disc)
 GYRO_GAIN           = 0.0006   # rad/(s*deg) bank-precession coupling
 SPIN_EPS            = 0.05     # avoid /0 when spin magnitude is tiny
 
+# Throwers match power and release angle to the distance: short passes are soft,
+# hucks are full power, and the disc is aimed to arrive around chest height.
+CATCH_HEIGHT        = 1.4      # m, height the thrower aims to deliver at
+MIN_THROW_SPEED     = 10.0     # m/s, softest pass
+THROW_SPEED_PER_M   = 0.4      # (m/s) added per metre of distance
+AOA_SEARCH_DEG      = (-10.0, 12.0)  # release angles a thrower can use
+
 # Receiver acceleration model: world-class sprinters reach ~7.5 m/s top speed
 # in ~1.5 s from rest, giving ~5 m/s^2 effective accel. A direction-change cut
 # costs a small replant time (~0.25 s) per radian of heading change.
@@ -205,6 +212,8 @@ def integrate_flight_3d(
     dt: float = 0.02,
     max_t: float = 8.0,
     wind: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    speed: Optional[float] = None,
+    aoa_deg: Optional[float] = None,
 ) -> Tuple[float, float, float, float, List[Tuple[float, float, float]]]:
     """3-DOF translational integrator with pitch/bank evolution.
 
@@ -217,12 +226,14 @@ def integrate_flight_3d(
     forces (drag, lift, Magnus) are computed using the disc's velocity relative
     to this wind so that headwinds slow the disc, tailwinds extend flight, and
     cross-winds push the path laterally.
+
+    `speed` and `aoa_deg` override the throw type's release speed and pitch.
     """
     params = THROW_PARAMS[throw]
-    v0       = float(params["release_speed"])
+    v0       = float(params["release_speed"] if speed is None else speed)
     spin     = float(params["spin_sign"])
     drag_k   = float(params["drag_k"])
-    theta    = math.radians(float(params["aoa_deg"]))   # pitch
+    theta    = math.radians(float(params["aoa_deg"] if aoa_deg is None else aoa_deg))  # pitch
     phi      = math.radians(float(params["bank_deg"]))  # bank (release roll)
     wvx, wvy, wvz = wind
 
@@ -316,6 +327,43 @@ def integrate_flight_3d(
             break
 
     return x, y, z, t, samples
+
+
+def release_speed_for(throw: ThrowType, distance: float) -> float:
+    """Release speed for a pass of `distance`, capped at the throw's maximum."""
+    return min(
+        float(THROW_PARAMS[throw]["release_speed"]),
+        MIN_THROW_SPEED + THROW_SPEED_PER_M * distance,
+    )
+
+
+def throw_to_point(
+    handler_x: float,
+    handler_y: float,
+    aim_x: float,
+    aim_y: float,
+    throw: ThrowType,
+    wind: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> Tuple[float, float, float, float, List[Tuple[float, float, float]]]:
+    """Fly a throw at the speed and release angle that bring the disc to the aim
+    point near CATCH_HEIGHT. If no angle works (too far, too much wind), the
+    closest attempt is returned and may land short or arrive too high.
+    Same return value as integrate_flight_3d."""
+    speed = release_speed_for(throw, math.hypot(aim_x - handler_x, aim_y - handler_y))
+    lo, hi = AOA_SEARCH_DEG
+    # Arrival height rises with release angle, so bisect on the angle.
+    for _ in range(10):
+        mid = 0.5 * (lo + hi)
+        flight = integrate_flight_3d(
+            handler_x, handler_y, aim_x, aim_y, throw, wind=wind, speed=speed, aoa_deg=mid
+        )
+        if abs(flight[2] - CATCH_HEIGHT) < 0.05:
+            break
+        if flight[2] < CATCH_HEIGHT:
+            lo = mid
+        else:
+            hi = mid
+    return flight
 
 
 # Back-compat wrappers — both names route to the 3D integrator so that
@@ -588,7 +636,7 @@ def find_catch_point(
     rx, ry = receiver.x, receiver.y
     # initial guess: aim at receiver, no lead
     aim_x, aim_y = rx, ry
-    end_x, end_y, end_z, t, samples = integrate_with_lateral_velocity(
+    end_x, end_y, end_z, t, samples = throw_to_point(
         handler.x, handler.y, aim_x, aim_y, throw, wind=wind
     )
     for _ in range(8):
@@ -597,7 +645,7 @@ def find_catch_point(
         # correct aim by the curvature offset (lead - end)
         aim_x += lead_x - end_x
         aim_y += lead_y - end_y
-        end_x, end_y, end_z, t, samples = integrate_with_lateral_velocity(
+        end_x, end_y, end_z, t, samples = throw_to_point(
             handler.x, handler.y, aim_x, aim_y, throw, wind=wind
         )
         if abs(end_x - lead_x) < 0.1 and abs(end_y - lead_y) < 0.1:
@@ -683,6 +731,13 @@ def evaluate_throw(
     # can't make the play in time.
     rec_reach = getattr(receiver, "reach_height", DEFAULT_REACH_HEIGHT)
     receiver_can_reach_height = cz <= rec_reach + VERTICAL_TOLERANCE
+    # The receiver needs the disc off the ground, within reach, and in time
+    # (same 0.4 s allowance as catch_probability).
+    receiver_can_play = (
+        cz > 0.0
+        and receiver_can_reach_height
+        and receiver_reach_time <= flight_time + 0.4
+    )
 
     if defender is not None:
         d_dist = dist(defender.x, defender.y, cx, cy)
@@ -695,13 +750,13 @@ def evaluate_throw(
         defender_can_reach_height = False
 
     p = catch_probability(receiver_arrival, defender_arrival, receiver_reach_time)
-    if not receiver_can_reach_height:
-        # disc sails over receiver's max jump reach
+    if not receiver_can_play:
+        # disc sails over the receiver, lands first, or can't be run down
         p = min(p, 0.05)
     if not defender_can_reach_height:
         # defender can't contest at this height: treat margin as effectively
         # huge in receiver's favor (no time pressure from this defender)
-        p = max(p, 0.85) if receiver_can_reach_height else p
+        p = max(p, 0.85) if receiver_can_play else p
 
     # --- Outcome classification --------------------------------------------
     outcome: str = "catch"
@@ -742,7 +797,9 @@ def evaluate_throw(
 
     # 3) Otherwise standard contested / block / catch by margin & P
     if outcome == "catch":
-        if p < 0.35:
+        if not receiver_can_play:
+            outcome = "incomplete"  # nobody needed to defend it
+        elif p < 0.35:
             outcome = "block"
         elif p < 0.6:
             outcome = "incomplete"
@@ -902,6 +959,12 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
         )
         if chosen.catch_x >= OFF_ENDZONE_X:
             detail += " GOAL."
+    elif outcome == "incomplete" and chosen.catch_probability < 0.35:
+        detail = (
+            f"{chosen.throw_type.capitalize()} falls incomplete near "
+            f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m - "
+            f"{chosen.receiver_id} can't reach it."
+        )
     elif outcome == "incomplete":
         detail = (
             f"Contested {chosen.throw_type} at ({chosen.catch_x:.1f}, "
