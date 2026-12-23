@@ -33,7 +33,7 @@ class OpenReceivers(unittest.TestCase):
     def test_flick_is_catchable_too(self):
         for distance in (10, 20, 30, 40):
             with self.subTest(distance=distance):
-                result = throw_to(offense("R", 10 + distance), force="backhand")
+                result = throw_to(offense("R", 10 + distance), force="flick")
                 self.assertTrue(result.chosen.throw_type.startswith("flick"))
                 self.assertEqual(result.outcome, "catch")
 
@@ -64,5 +64,60 @@ class ReleaseSpeed(unittest.TestCase):
                 self.assertEqual(sim.release_speed_for(throw, 100), maximum)
 
 
+class StallCount(unittest.TestCase):
+    def test_weighted_score_favors_value_then_catch_probability(self):
+        deep = sim.ThrowOption(
+            receiver_id="deep",
+            catch_x=0.0,
+            catch_y=0.0,
+            flight_time=0.0,
+            receiver_arrival=0.0,
+            defender_arrival=0.0,
+            defender_id=None,
+            catch_probability=0.6,
+            yards_gained=0.0,
+            expected_value=0.5,
+        )
+        dump = sim.ThrowOption(
+            receiver_id="dump",
+            catch_x=0.0,
+            catch_y=0.0,
+            flight_time=0.0,
+            receiver_arrival=0.0,
+            defender_arrival=0.0,
+            defender_id=None,
+            catch_probability=0.98,
+            yards_gained=0.0,
+            expected_value=0.1,
+        )
+
+        self.assertGreater(
+            sim.stall_weighted_score(deep, 0),
+            sim.stall_weighted_score(dump, 0),
+        )
+        self.assertGreater(
+            sim.stall_weighted_score(dump, 9),
+            sim.stall_weighted_score(deep, 9),
+        )
+
+
+class Callahan(unittest.TestCase):
+    def test_interception_in_own_end_zone_is_a_callahan(self):
+        result = throw_to(offense("R", 25), [defender("D", 12)], handler_x=5)
+        self.assertEqual(result.outcome, "callahan")
+
+    def test_interception_in_attacking_end_zone_is_not(self):
+        result = throw_to(offense("R", 95), [defender("D", 88)], handler_x=75)
+        self.assertEqual(result.outcome, "interception")
+
+
+class ZoneDefense(unittest.TestCase):
+    def test_zone_defender_plays_from_their_spot(self):
+        # Placed far away at (20, 2), but their zone spot (46, 9.25) is in the receiver's path.
+        result = throw_to(offense("R", 40, y=9.25), [defender("D", 20, y=2)], scheme="zone")
+        self.assertNotEqual(result.outcome, "catch")
+
+
+ 
 if __name__ == "__main__":
     unittest.main()

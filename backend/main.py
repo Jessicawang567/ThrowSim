@@ -411,8 +411,8 @@ class SimulateRequest(BaseModel):
     # Ambient wind vector in m/s. vx along field length (positive = tailwind
     # toward attacking endzone), vy across field width, vz vertical.
     wind: WindVec = Field(default_factory=WindVec)
-    # Marker force: which side the mark is taking away. 'flick' forces the
-    # thrower to throw backhand (right-handed thrower); 'backhand' forces flick.
+    # Marker force: which side the mark is taking away. 'flick' forces a flick,
+    # and 'backhand' forces a backhand.
     force: Literal["flick", "backhand", "none"] = "none"
     # Stall count carried across simulations. Advances by ~stall_advance each
     # play; resets to 0 on a completion in the response.
@@ -788,10 +788,9 @@ def evaluate_throw(
                 cz = iz
                 flight_time = t_ic
                 outcome = "interception"
-                # Callahan: interception in attacking end zone (offense's
-                # scoring end zone, which is the defense's defending end zone
-                # from their perspective).
-                if cx >= OFF_ENDZONE_X:
+                # Callahan: interception in the offense's own end zone
+                # (x <= 18), where the defense scores.
+                if cx <= DEF_ENDZONE_X:
                     outcome = "callahan"
                 p = 0.05
 
@@ -864,6 +863,15 @@ def field():
     }
 
 
+def stall_weighted_score(option: ThrowOption, stall_count: float) -> float:
+    """Blend expected value with catch probability
+
+    w = stall_count / 10 (clamped to 0..1). At stall 0 this is just expected value, 
+    near stall 10 it is mostly catch_probability, so the safe throws win.
+    """
+    w = min(max(stall_count / 10.0, 0.0), 1.0)
+    return (1 - w) * option.expected_value + w * option.catch_probability
+
 @app.post("/api/simulate", response_model=SimulateResponse)
 def simulate(req: SimulateRequest) -> SimulateResponse:
     players = req.players
@@ -882,19 +890,25 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
 
     matchups = assign_defenders(players, req.scheme, handler)  # offense_id -> defender_id
     def_lookup = {p.id: p for p in players if p.team == "defense"}
+    # Zone and cup: defenders have already set up at their spots, so they
+    # start the race from there, not from where they were placed.
+    if req.scheme != "man":
+        for d_id, (sx, sy) in _ANCHORS[req.scheme].items():
+            if d_id in def_lookup:
+                def_lookup[d_id] = def_lookup[d_id].model_copy(update={"x": sx, "y": sy})
     all_defenders = list(def_lookup.values())
     off_lookup = {p.id: p for p in players if p.team == "offense"}
 
     wind_t = (req.wind.vx, req.wind.vy, req.wind.vz)
 
     # Marker force: bias throw selection away from forced side. A 'flick' force
-    # means the mark blocks the flick side, so flick-family throws are heavily
-    # discouraged; mirror for 'backhand'.
+    # means the mark takes away the backhand, so backhand-family throws switch
+    # to their flick equivalents. Mirror for 'backhand'.
     flick_family = {ThrowType.flick, ThrowType.flick_io, ThrowType.flick_oi, ThrowType.scoober}
     bh_family = {ThrowType.backhand, ThrowType.backhand_io, ThrowType.backhand_oi, ThrowType.hammer}
 
     def apply_force(t: ThrowType) -> ThrowType:
-        if req.force == "flick" and t in flick_family:
+        if req.force == "backhand" and t in flick_family:
             # Swap to closest backhand-family equivalent
             return {
                 ThrowType.flick: ThrowType.backhand,
@@ -902,7 +916,7 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
                 ThrowType.flick_oi: ThrowType.backhand_oi,
                 ThrowType.scoober: ThrowType.hammer,
             }[t]
-        if req.force == "backhand" and t in bh_family:
+        if req.force == "flick" and t in bh_family:
             return {
                 ThrowType.backhand: ThrowType.flick,
                 ThrowType.backhand_io: ThrowType.flick_io,
@@ -946,7 +960,7 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
                 defender_predicted_positions={},
             )
     else:
-        chosen = max(options, key=lambda o: o.expected_value)
+        chosen = max(options, key=lambda o: stall_weighted_score(o,req.stall_count))
 
     # Decide outcome: defer to the per-option outcome computed in evaluate_throw.
     margin = chosen.defender_arrival - chosen.receiver_arrival
@@ -992,7 +1006,7 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
     elif outcome == "callahan":
         detail = (
             f"CALLAHAN! Defender catches the {chosen.throw_type} in the "
-            f"attacking end zone at ({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m."
+            f"offense's own end zone at ({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m."
         )
     else:
         detail = ""
