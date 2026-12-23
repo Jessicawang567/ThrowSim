@@ -1,4 +1,26 @@
+import { useState } from "react";
 import type { Player } from "../types";
+
+// A number box that lets you type freely. While editing it shows your text as-is
+// and only sends real numbers up; when you click away it shows the saved value.
+function NumberField({ value, onCommit }: { value: number; onCommit: (v: number) => void }) {
+  const [text, setText] = useState<string | null>(null); // null = not editing
+  return (
+    <input
+      type="number"
+      step={0.5}
+      value={text ?? value.toFixed(1)}
+      onFocus={() => setText(value.toFixed(1))}
+      onChange={(e) => {
+        setText(e.target.value);
+        const v = parseFloat(e.target.value);
+        if (Number.isFinite(v)) onCommit(v);
+      }}
+      onBlur={() => setText(null)}
+      className="mt-1 w-full rounded bg-slate-800 px-2 py-1 text-white ring-1 ring-slate-700"
+    />
+  );
+}
 
 interface Props {
   player: Player | null;
@@ -54,22 +76,18 @@ export function PlayerInspector({ player, onChange, onMakeHandler, onDelete }: P
       <div className="grid grid-cols-2 gap-2 text-sm">
         <label className="text-slate-400">
           x (m)
-          <input
-            type="number"
-            value={player.x.toFixed(1)}
-            step={0.5}
-            onChange={(e) => onChange({ ...player, x: parseFloat(e.target.value) })}
-            className="mt-1 w-full rounded bg-slate-800 px-2 py-1 text-white ring-1 ring-slate-700"
+          <NumberField
+            key={`${player.id}-x`}
+            value={player.x}
+            onCommit={(v) => onChange({ ...player, x: v })}
           />
         </label>
         <label className="text-slate-400">
           y (m)
-          <input
-            type="number"
-            value={player.y.toFixed(1)}
-            step={0.5}
-            onChange={(e) => onChange({ ...player, y: parseFloat(e.target.value) })}
-            className="mt-1 w-full rounded bg-slate-800 px-2 py-1 text-white ring-1 ring-slate-700"
+          <NumberField
+            key={`${player.id}-y`}
+            value={player.y}
+            onCommit={(v) => onChange({ ...player, y: v })}
           />
         </label>
       </div>
