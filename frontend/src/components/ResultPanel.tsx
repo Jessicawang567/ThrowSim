@@ -104,7 +104,10 @@ export function ResultPanel({ loading, error, result, highlightId, onHighlight }
                       {o.yards_gained.toFixed(1)}m
                     </span>
                     <span>EV {o.expected_value.toFixed(3)}</span>
-                    <span>flight {o.flight_time.toFixed(2)}s</span>
+                    <span>
+                      {o.release_delay > 0 && `hold ${o.release_delay.toFixed(2)}s · `}
+                      flight {o.flight_time.toFixed(2)}s
+                    </span>
                   </div>
                 </div>
               );

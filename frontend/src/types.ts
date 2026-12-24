@@ -29,6 +29,7 @@ export interface ThrowOption {
     | "interception"
     | "callahan";
   flight_path: [number, number][];
+  release_delay: number; // seconds the thrower held the disc while the cut developed
 }
 
 export type Scheme = "man" | "zone" | "cup";
@@ -55,6 +56,9 @@ export interface SimulateResponse {
   options: ThrowOption[];
   receiver_predicted_positions: Record<string, [number, number]>;
   defender_predicted_positions: Record<string, [number, number]>;
+  // Where everyone stands when the disc is released: cutters part-way through
+  // their cuts, man defenders shadowing them, zone defenders on their spots.
+  release_positions: Record<string, [number, number]>;
   scheme: Scheme;
   stall_count: number;
   force: Force;

@@ -16,8 +16,8 @@ export function defaultPlayers(): Player[] {
   const defense: Player[] = offense.map((o, i) => ({
     id: `D${i + 1}`,
     team: "defense",
-    x: Math.min(FIELD_LENGTH - 1, o.x + 2),
-    y: o.y + (i % 2 === 0 ? 1 : -1),
+    x: Math.min(FIELD_LENGTH - 1, o.x + 1.5),
+    y: o.y + (i % 2 === 0 ? 2.8 : -2.8),
     direction: null,
     is_handler: false,
   }));

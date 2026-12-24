@@ -69,35 +69,35 @@ export default function App() {
 
   return (
     <div className="min-h-screen text-slate-100">
-      <header className="border-b border-slate-800 bg-slate-950/80 backdrop-blur sticky top-0 z-10">
+      <header className="border-b border-slate-800 bg-slate-950/80 backdrop-blur md:sticky top-0 z-10">
         <div className="max-w-[1400px] mx-auto px-4 py-3 flex flex-wrap items-center gap-4">
           <div>
-            <h1 className="text-xl font-bold tracking-tight">
-              Ultimate Frisbee Stack Simulator
-            </h1>
+            <h1 className="text-xl font-bold tracking-tight">ThrowSim</h1>
             <p className="text-xs text-slate-400">
-              Top-down 7v7 · world-class players · static catch prediction with motion
+              Set up a play, then see where the disc goes and who comes down with it.
             </p>
           </div>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
-              <span className="uppercase tracking-wider">D scheme</span>
+              <span className="uppercase tracking-wider whitespace-nowrap">Defense</span>
               <div className="flex rounded-md ring-1 ring-slate-700 overflow-hidden text-sm">
-                {(["man", "zone", "cup"] as Scheme[]).map((s) => (
+                {/* "Zone" uses the backend's cup scheme: in real ultimate, a zone is
+                    built around a cup of three defenders on the thrower. */}
+                {([["man", "Man"], ["cup", "Zone"]] as [Scheme, string][]).map(([s, label]) => (
                   <button
                     key={s}
                     onClick={() => setScheme(s)}
-                    className={`px-2.5 py-1.5 capitalize ${
+                    className={`px-2.5 py-1.5 ${
                       scheme === s ? "bg-slate-700 text-white" : "text-slate-400"
                     }`}
                   >
-                    {s}
+                    {label}
                   </button>
                 ))}
               </div>
             </div>
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
-              <span className="uppercase tracking-wider">Force</span>
+              <span className="uppercase tracking-wider whitespace-nowrap">Force</span>
               <div className="flex rounded-md ring-1 ring-slate-700 overflow-hidden text-sm">
                 {(["none", "flick", "backhand"] as Force[]).map((f) => (
                   <button
@@ -113,7 +113,7 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
-              <span className="uppercase tracking-wider">Stall</span>
+              <span className="uppercase tracking-wider whitespace-nowrap">Stall</span>
               <input
                 type="number"
                 min={0}
@@ -214,13 +214,15 @@ export default function App() {
             <Legend swatch="#fde047" label="Handler (holds disc)" />
             <Legend swatch="#f8fafc" label="Offense" />
             <Legend swatch="#ef4444" label="Defense" />
-            <Legend swatch="#22d3ee" label="Selected target / catch point" />
+            <Legend swatch="#22d3ee" label="Target · path of a completed throw" />
+            <Legend swatch="#f87171" label="Path of a turnover" />
           </div>
           <p className="text-xs text-slate-400">
             <span className="text-slate-200">Drag</span> to move ·
             <span className="text-slate-200"> Shift-drag</span> an offensive player to
-            set running direction · ghost markers show predicted positions at catch
-            time, accounting for defender pursuit during disc flight.
+            set running direction · <span className="text-slate-200">Simulate</span> plays
+            the throw: the handler waits while the cuts develop, then throws; defenders chase,
+            and dashed rings show where each player started. Touch any player to go back to your setup.
           </p>
           {highlightId && result && (
             <div className="text-xs text-slate-300">
