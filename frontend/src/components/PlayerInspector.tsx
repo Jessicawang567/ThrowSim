@@ -30,16 +30,17 @@ interface Props {
 }
 
 const DIRS: { label: string; rad: number }[] = [
-  { label: "↑ deep (toward end zone)", rad: 0 },
-  { label: "↗ in-cut break side", rad: -Math.PI / 4 },
-  { label: "→ across (break)", rad: -Math.PI / 2 },
-  { label: "↘ under break", rad: -(3 * Math.PI) / 4 },
-  { label: "↓ dump", rad: Math.PI },
-  { label: "↙ under open", rad: (3 * Math.PI) / 4 },
-  { label: "← across (open)", rad: Math.PI / 2 },
-  { label: "↖ in-cut open", rad: Math.PI / 4 },
+  { label: "→ deep", rad: 0 },
+  { label: "↗ deep, toward top sideline", rad: -Math.PI / 4 },
+  { label: "↑ across, to top sideline", rad: -Math.PI / 2 },
+  { label: "↖ under, toward top", rad: -(3 * Math.PI) / 4 },
+  { label: "← under (back to the thrower)", rad: Math.PI },
+  { label: "↙ under, toward bottom", rad: (3 * Math.PI) / 4 },
+  { label: "↓ across, to bottom sideline", rad: Math.PI / 2 },
+  { label: "↘ deep, toward bottom sideline", rad: Math.PI / 4 },
 ];
-// Note: in our coord system +x is downfield, +y is right. We map labels intuitively.
+// Angles are in radians from "deep" (to the right on screen). SVG y grows
+// downward, so negative angles point up the screen, toward the top sideline.
 
 export function PlayerInspector({ player, onChange, onMakeHandler, onDelete }: Props) {
   if (!player) {
