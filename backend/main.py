@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import math
 from enum import Enum
-from typing import List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -116,30 +116,66 @@ DEFAULT_ACCEL = 5.0  # m/s^2
 DIR_CHANGE_PENALTY_S_PER_RAD = 0.25 / math.pi * math.pi  # = 0.25 s per rad
 
 
-def receiver_run_time(distance: float, top_speed: float, accel: float,
-                      dir_change_rad: float = 0.0) -> float:
-    """Time to cover `distance` with accel-then-top-speed kinematics, plus a
-    direction-change replant penalty proportional to heading change."""
+def _standing_run_time(distance: float, top_speed: float, accel: float) -> float:
+    """Seconds to run `distance` from standing, with v(t) = min(a*t, vmax)."""
     if distance <= 0.0:
-        return DIR_CHANGE_PENALTY_S_PER_RAD * abs(dir_change_rad)
+        return 0.0
     t_to_top = top_speed / max(accel, 1e-6)
     d_to_top = 0.5 * accel * t_to_top * t_to_top
     if distance <= d_to_top:
-        t = math.sqrt(2.0 * distance / accel)
-    else:
-        t = t_to_top + (distance - d_to_top) / top_speed
-    return t + DIR_CHANGE_PENALTY_S_PER_RAD * abs(dir_change_rad)
+        return math.sqrt(2.0 * distance / accel)
+    return t_to_top + (distance - d_to_top) / top_speed
+
+
+def distance_covered(t: float, top_speed: float, accel: float, head_start: float = 0.0) -> float:
+    """Metres run in the next t seconds by someone who has already been
+    sprinting for `head_start` seconds (0 = standing start)."""
+    def from_standing(tt: float) -> float:
+        if tt <= 0.0:
+            return 0.0
+        t_to_top = top_speed / max(accel, 1e-6)
+        if tt <= t_to_top:
+            return 0.5 * accel * tt * tt
+        return 0.5 * accel * t_to_top * t_to_top + top_speed * (tt - t_to_top)
+
+    if t <= 0.0:
+        return 0.0
+    return from_standing(head_start + t) - from_standing(head_start)
+
+
+def receiver_run_time(distance: float, top_speed: float, accel: float,
+                      dir_change_rad: float = 0.0, head_start: float = 0.0) -> float:
+    """Time to cover `distance` with accel-then-top-speed kinematics, plus a
+    direction-change replant penalty proportional to heading change.
+    `head_start` is how long they have already been sprinting this way: a
+    runner already at speed covers the distance sooner."""
+    already = distance_covered(head_start, top_speed, accel)
+    t = _standing_run_time(distance + already, top_speed, accel) - head_start
+    return max(0.0, t) + DIR_CHANGE_PENALTY_S_PER_RAD * abs(dir_change_rad)
 
 
 def receiver_position_at(px: float, py: float, dirx: float, diry: float,
-                         t: float, top_speed: float, accel: float) -> Tuple[float, float]:
-    """Position at time t given unit direction (dirx, diry), v(t)=min(a*t, vmax)."""
-    t_to_top = top_speed / max(accel, 1e-6)
-    if t <= t_to_top:
-        d = 0.5 * accel * t * t
-    else:
-        d = 0.5 * accel * t_to_top * t_to_top + top_speed * (t - t_to_top)
+                         t: float, top_speed: float, accel: float,
+                         head_start: float = 0.0) -> Tuple[float, float]:
+    """Position after t more seconds running in unit direction (dirx, diry)."""
+    d = distance_covered(t, top_speed, accel, head_start)
     return px + dirx * d, py + diry * d
+
+
+MOMENTUM_MAX_TURN = math.pi / 4  # keep your speed only if the new run is within 45 deg
+
+
+def momentum(p: "Player", tx: float, ty: float) -> float:
+    """Head start (seconds of sprinting) that player p keeps when running to
+    (tx, ty): all of it if that is roughly the way they are already running,
+    none if they have to change direction sharply."""
+    if p.head_start <= 0.0 or p.direction is None:
+        return 0.0
+    if math.hypot(tx - p.x, ty - p.y) < 1e-6:
+        return p.head_start
+    new = math.atan2(ty - p.y, tx - p.x)
+    turn = abs((new - p.direction + math.pi) % (2 * math.pi) - math.pi)
+    return p.head_start if turn <= MOMENTUM_MAX_TURN else 0.0
 
 
 def cl_of_alpha(alpha_deg: float) -> float:
@@ -393,6 +429,9 @@ class Player(BaseModel):
     # Sprint acceleration (m/s^2) to top speed — used for accel-then-top-speed
     # receiver kinematics; world-class default ~5 m/s^2.
     accel: float = Field(default=DEFAULT_ACCEL, ge=1.0, le=12.0)
+    # Seconds this player has already been sprinting in `direction` (set by
+    # the simulator when the thrower waits; the app never sends it).
+    head_start: float = Field(default=0.0, ge=0.0)
 
 
 class WindVec(BaseModel):
@@ -438,6 +477,8 @@ class ThrowOption(BaseModel):
         "catch", "block", "incomplete", "out_of_bounds", "interception", "callahan"
     ] = "catch"
     flight_path: List[List[float]] = []
+    # Seconds the thrower held the disc while the cuts developed.
+    release_delay: float = 0.0
 
 
 class SimulateResponse(BaseModel):
@@ -456,6 +497,9 @@ class SimulateResponse(BaseModel):
     options: List[ThrowOption]
     receiver_predicted_positions: dict  # id -> (x, y) at chosen flight time
     defender_predicted_positions: dict
+    # Where everyone stands when the disc is released: cutters part-way through
+    # their cuts, man defenders shadowing them, zone defenders on their spots.
+    release_positions: dict = {}
     scheme: Literal["man", "zone", "cup"] = "man"
     stall_count: float = 0.0
     force: Literal["flick", "backhand", "none"] = "none"
@@ -550,36 +594,94 @@ def assign_defenders(
         return mapping
 
     if scheme == "cup":
-        # 3-person cup around the thrower: mark, strong-side, weak-side at
-        # fixed offsets ~3m from handler.
+        # Zone defense: the 3 defenders nearest the thrower form a cup and stay
+        # on the handler. The other 4 each own an area (left wing, right wing,
+        # middle-middle, deep) and guard whoever is in it, handing cutters off
+        # as they cross from one area to the next.
         offsets = [(2.5, 0.0), (1.5, 2.5), (1.5, -2.5)]
         anchors: dict = {}
         sorted_def = sorted(defense, key=lambda d: dist(d.x, d.y, handler.x, handler.y))
         cup = sorted_def[:3]
-        wall = sorted_def[3:]
         for d, (ox, oy) in zip(cup, offsets):
-            ax, ay = clamp_to_field(handler.x + ox, handler.y + oy)
-            anchors[d.id] = (ax, ay)
-        # wall: spaced across the field ~15m downfield of the handler
-        wall_x = min(handler.x + 15.0, FIELD_LENGTH - 2.0)
-        if wall:
-            for i, d in enumerate(wall):
-                wy = FIELD_WIDTH * (i + 1) / (len(wall) + 1)
-                anchors[d.id] = (wall_x, wy)
-        mapping = {}
-        for o in offense:
-            best_d = min(
-                anchors.items(), key=lambda kv: dist(o.x, o.y, kv[1][0], kv[1][1])
-            )[0]
-            mapping[o.id] = best_d
+            anchors[d.id] = clamp_to_field(handler.x + ox, handler.y + oy)
+
+        layout = zone_layout(handler)
+        pairs = sorted(
+            (dist(d.x, d.y, *home), d.id, name)
+            for d in sorted_def[3:] for name, (_, home) in layout.items()
+        )
+        areas: dict = {}  # def_id -> (x0, x1, y0, y1)
+        used_def, used_area = set(), set()
+        for _, d_id, name in pairs:
+            if d_id in used_def or name in used_area:
+                continue
+            used_def.add(d_id)
+            used_area.add(name)
+            areas[d_id] = layout[name][0]
+            anchors[d_id] = layout[name][1]
+        for d in sorted_def[3:]:  # more than 4 left over: they just hold
+            anchors.setdefault(d.id, (d.x, d.y))
+
         _ANCHORS[scheme] = anchors
-        return mapping
+        _ZONE.clear()
+        _ZONE.update({"cup": [d.id for d in cup], "areas": areas, "homes": anchors})
+        return {o.id: zone_owner(o.x, o.y) for o in offense}
 
     return {}
 
 
 # anchor cache keyed by scheme; populated by assign_defenders
 _ANCHORS: dict = {"man": {}, "zone": {}, "cup": {}}
+# Zone ("cup" scheme) layout for the current simulation: cup ids, each zone
+# defender's area, and everyone's home spot. Populated by assign_defenders.
+_ZONE: dict = {"cup": [], "areas": {}, "homes": {}}
+
+ZONE_SHALLOW = 20.0  # metres downfield of the thrower covered by wings and middle
+
+
+def zone_layout(handler: Player) -> dict:
+    """The four zone areas as name -> ((x0, x1, y0, y1), home spot)."""
+    near = min(handler.x + 3.0, FIELD_LENGTH - 2.0)          # just past the cup
+    mid = min(handler.x + ZONE_SHALLOW, FIELD_LENGTH - 1.0)  # shallow/deep line
+    w1, w2 = FIELD_WIDTH * 0.3, FIELD_WIDTH * 0.7
+    home_x = (near + mid) / 2
+    deep_x = min(mid + 15.0, FIELD_LENGTH - 3.0)
+    return {
+        "deep": ((mid, FIELD_LENGTH, 0.0, FIELD_WIDTH), (deep_x, FIELD_WIDTH / 2)),
+        "middle": ((near, mid, w1, w2), (home_x, FIELD_WIDTH / 2)),
+        "left wing": ((near, mid, 0.0, w1), (home_x, FIELD_WIDTH * 0.15)),
+        "right wing": ((near, mid, w2, FIELD_WIDTH), (home_x, FIELD_WIDTH * 0.85)),
+    }
+
+
+def _inside(rect, x: float, y: float) -> bool:
+    x0, x1, y0, y1 = rect
+    return x0 <= x <= x1 and y0 <= y <= y1
+
+
+def zone_owner(x: float, y: float) -> str:
+    """Which zone defender is responsible for the spot (x, y): whoever owns
+    the area it is in; elsewhere (around the thrower, or an empty area) the
+    defender whose home spot is nearest."""
+    for d_id, rect in _ZONE["areas"].items():
+        if _inside(rect, x, y):
+            return d_id
+    return min(_ZONE["homes"].items(), key=lambda kv: dist(x, y, *kv[1]))[0]
+
+
+def zone_target(d_id: str, cutters: List[Tuple[float, float]]) -> Tuple[float, float]:
+    """Where a zone defender wants to be: on the cutter in their area nearest
+    their home spot (but never outside the area), or back home if it's empty."""
+    home = _ZONE["homes"][d_id]
+    rect = _ZONE["areas"].get(d_id)
+    if rect is None:
+        return home
+    mine = [c for c in cutters if _inside(rect, *c)]
+    if not mine:
+        return home
+    cx, cy = min(mine, key=lambda c: dist(c[0], c[1], *home))
+    x0, x1, y0, y1 = rect
+    return min(max(cx, x0), x1), min(max(cy, y0), y1)
 
 
 def best_throw_type(handler: Player, target_x: float, target_y: float) -> ThrowType:
@@ -640,7 +742,9 @@ def find_catch_point(
         handler.x, handler.y, aim_x, aim_y, throw, wind=wind
     )
     for _ in range(8):
-        lead_x, lead_y = receiver_position_at(rx, ry, dirx, diry, t, player_speed, accel)
+        lead_x, lead_y = receiver_position_at(
+            rx, ry, dirx, diry, t, player_speed, accel, receiver.head_start
+        )
         lead_x, lead_y = clamp_to_field(lead_x, lead_y)
         # correct aim by the curvature offset (lead - end)
         aim_x += lead_x - end_x
@@ -668,16 +772,6 @@ def catch_probability(
     return 1.0 / (1.0 + math.exp(-margin / 0.35))
 
 
-def _path_crosses_oob(samples: List[Tuple[float, float, float]]) -> Optional[Tuple[float, float]]:
-    """Return the (x, y) point at which the flight path first exits the
-    sideline/endline rectangle, or None if it stays in bounds."""
-    for s in samples:
-        x, y = s[0], s[1]
-        if x < 0.0 or x > FIELD_LENGTH or y < 0.0 or y > FIELD_WIDTH:
-            return (max(0.0, min(FIELD_LENGTH, x)), max(0.0, min(FIELD_WIDTH, y)))
-    return None
-
-
 def _defender_intercept(
     defender: Player,
     samples: List[Tuple[float, float, float]],
@@ -689,10 +783,17 @@ def _defender_intercept(
     within the defender's vertical reach. Returns (sample_index, time, point).
     """
     reach = getattr(defender, "reach_height", DEFAULT_REACH_HEIGHT)
+    accel = getattr(defender, "accel", DEFAULT_ACCEL)
     for i, (px, py, pz) in enumerate(samples):
         t_disc = i * dt
         d_dist = dist(defender.x, defender.y, px, py)
-        t_def = d_dist / player_speed + REACTION_DELAY
+        # Same rule as everyone else: react late, then sprint from standing.
+        # They only need to get within arm's reach of the disc, not onto it.
+        run = max(0.0, d_dist - DEFENDER_REACH)
+        t_def = (
+            receiver_run_time(run, player_speed, accel, head_start=momentum(defender, px, py))
+            + REACTION_DELAY
+        )
         # vertical contestability: disc must be within reach + small tolerance
         if pz > reach + VERTICAL_TOLERANCE:
             continue
@@ -724,7 +825,10 @@ def evaluate_throw(
         diff = (new - cur + math.pi) % (2 * math.pi) - math.pi
         dir_change = abs(diff)
     rx_accel = getattr(receiver, "accel", DEFAULT_ACCEL)
-    receiver_reach_time = receiver_run_time(receiver_run_dist, player_speed, rx_accel, dir_change)
+    receiver_reach_time = receiver_run_time(
+        receiver_run_dist, player_speed, rx_accel, dir_change,
+        head_start=momentum(receiver, cx, cy),
+    )
     receiver_arrival = max(flight_time, receiver_reach_time)
 
     # 3D contest: if disc is above receiver's reach (even laying out), they
@@ -742,7 +846,10 @@ def evaluate_throw(
     if defender is not None:
         d_dist = dist(defender.x, defender.y, cx, cy)
         d_accel = getattr(defender, "accel", DEFAULT_ACCEL)
-        defender_arrival = receiver_run_time(d_dist, player_speed, d_accel) + REACTION_DELAY
+        defender_arrival = (
+            receiver_run_time(d_dist, player_speed, d_accel, head_start=momentum(defender, cx, cy))
+            + REACTION_DELAY
+        )
         def_reach = getattr(defender, "reach_height", DEFAULT_REACH_HEIGHT)
         defender_can_reach_height = cz <= def_reach + VERTICAL_TOLERANCE
     else:
@@ -761,11 +868,11 @@ def evaluate_throw(
     # --- Outcome classification --------------------------------------------
     outcome: str = "catch"
 
-    # 1) Out of bounds: any point on flight path leaves the field
-    oob_pt = _path_crosses_oob(samples)
-    if oob_pt is not None:
+    # 1) Out of bounds: in ultimate the disc may fly over a line and curve back
+    #    in. Only where it is caught (or lands) decides whether it is out.
+    if not (0.0 <= cx <= FIELD_LENGTH and 0.0 <= cy <= FIELD_WIDTH):
         outcome = "out_of_bounds"
-        cx, cy = oob_pt
+        cx, cy = clamp_to_field(cx, cy)
         p = min(p, 0.05)
 
     # 2) Interception: any defender (not just the matched one) can reach a
@@ -872,6 +979,74 @@ def stall_weighted_score(option: ThrowOption, stall_count: float) -> float:
     w = min(max(stall_count / 10.0, 0.0), 1.0)
     return (1 - w) * option.expected_value + w * option.catch_probability
 
+# How long the thrower may hold the disc while the cuts develop (seconds).
+# Only waits that keep the stall count under 10 are tried.
+WAIT_OPTIONS = (0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
+# A cut lasts this long; then the cutter pulls up and their defender closes
+# the gap, so holding the disc longer stops helping.
+CUT_DURATION = 2.0
+
+
+def players_at_release(
+    off_lookup: Dict[str, Player],
+    def_lookup: Dict[str, Player],
+    matchups: Dict[str, str],
+    scheme: str,
+    wait: float,
+    player_speed: float,
+) -> Tuple[Dict[str, Player], Dict[str, Player]]:
+    """Where everyone is after the thrower holds the disc for `wait` seconds.
+    Cutters run their cuts from standing. Man defenders shadow their cutter a
+    reaction time behind. Zone defenders hold their spots; the mark stays on
+    the thrower. Anyone still running keeps their speed as `head_start`."""
+    off_rel: Dict[str, Player] = {}
+    for o in off_lookup.values():
+        if wait <= 0.0 or o.is_handler or o.direction is None:
+            off_rel[o.id] = o
+            continue
+        run = min(wait, CUT_DURATION)
+        nx, ny = receiver_position_at(
+            o.x, o.y, math.cos(o.direction), math.sin(o.direction), run, player_speed, o.accel
+        )
+        cx, cy = clamp_to_field(nx, ny)
+        # Still sprinting if the cut isn't over and they haven't hit a line.
+        stopped = wait >= CUT_DURATION or (cx, cy) != (nx, ny)
+        off_rel[o.id] = o.model_copy(update={"x": cx, "y": cy, "head_start": 0.0 if stopped else wait})
+
+    anchors = _ANCHORS.get(scheme, {}) if scheme != "man" else {}
+    guarding = {d_id: o_id for o_id, d_id in matchups.items()}  # defender -> cutter
+    lag = wait - REACTION_DELAY
+    def_rel: Dict[str, Player] = {}
+    cutter_spots = [(o.x, o.y) for o in off_rel.values() if not o.is_handler]
+    for d in def_lookup.values():
+        if scheme == "cup":
+            # Zone: the cup stays on the handler; area defenders move toward
+            # the cutter in their area (or home), as far as they get in time.
+            tx, ty = zone_target(d.id, cutter_spots)
+            reach = distance_covered(lag, player_speed, d.accel)
+            gap = dist(d.x, d.y, tx, ty)
+            if gap > reach > 0.0:
+                tx, ty = d.x + (tx - d.x) / gap * reach, d.y + (ty - d.y) / gap * reach
+            elif reach <= 0.0:
+                tx, ty = d.x, d.y
+            def_rel[d.id] = d.model_copy(update={"x": tx, "y": ty})
+            continue
+        cutter = off_lookup.get(guarding.get(d.id, ""))
+        holds_spot = d.id in anchors or cutter is None or cutter.direction is None or cutter.is_handler
+        if holds_spot or lag <= 0.0:
+            def_rel[d.id] = d
+            continue
+        step = distance_covered(min(lag, CUT_DURATION), player_speed, d.accel)
+        nx = d.x + math.cos(cutter.direction) * step
+        ny = d.y + math.sin(cutter.direction) * step
+        cx, cy = clamp_to_field(nx, ny)
+        stopped = lag >= CUT_DURATION or (cx, cy) != (nx, ny)
+        def_rel[d.id] = d.model_copy(update={
+            "x": cx, "y": cy, "direction": cutter.direction, "head_start": 0.0 if stopped else lag,
+        })
+    return off_rel, def_rel
+
+
 @app.post("/api/simulate", response_model=SimulateResponse)
 def simulate(req: SimulateRequest) -> SimulateResponse:
     players = req.players
@@ -925,16 +1100,51 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
             }[t]
         return t
 
+    # The thrower may hold the disc while the cuts develop, as long as the
+    # stall count stays under 10. Work out where everyone is for each wait.
+    waits = [w for w in WAIT_OPTIONS if w == 0.0 or req.stall_count + w < 10.0]
+    at_release = {
+        w: players_at_release(off_lookup, def_lookup, matchups, req.scheme, w, req.player_speed)
+        for w in waits
+    }
+
+    # For each receiver, try every wait and keep the one that scores best.
     options: List[ThrowOption] = []
     for o in players:
         if o.team != "offense" or o.id == handler.id:
             continue
-        defender = def_lookup.get(matchups.get(o.id, ""), None)
-        throw = apply_force(best_throw_type(handler, o.x, o.y))
-        opt = evaluate_throw(
-            handler, o, defender, all_defenders, req.player_speed, throw, wind=wind_t
-        )
-        options.append(opt)
+        best: Optional[ThrowOption] = None
+        best_score = -math.inf
+        for w in waits:
+            off_rel, def_rel = at_release[w]
+            receiver = off_rel[o.id]
+            if req.scheme == "cup":
+                # Zone: guarded by whoever owns the area the receiver is in.
+                defender = def_rel.get(zone_owner(receiver.x, receiver.y))
+            else:
+                defender = def_rel.get(matchups.get(o.id, ""), None)
+            throw = apply_force(best_throw_type(handler, receiver.x, receiver.y))
+            opt = evaluate_throw(
+                handler, receiver, defender, list(def_rel.values()), req.player_speed, throw,
+                wind=wind_t,
+            )
+            if req.scheme == "cup":
+                # If the disc arrives in a different area, the cutter has been
+                # handed off: the contest is against that area's defender.
+                owner = def_rel.get(zone_owner(opt.catch_x, opt.catch_y))
+                if owner is not None and (defender is None or owner.id != defender.id):
+                    opt = evaluate_throw(
+                        handler, receiver, owner, list(def_rel.values()), req.player_speed,
+                        throw, wind=wind_t,
+                    )
+            opt.release_delay = w
+            # Judge every wait at today's stall count, so holding longer is
+            # never rewarded for itself; on a tie the shorter hold wins.
+            score = stall_weighted_score(opt, req.stall_count)
+            if score > best_score + 1e-9:
+                best, best_score = opt, score
+        assert best is not None
+        options.append(best)
 
     if not options:
         return SimulateResponse(
@@ -960,7 +1170,7 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
                 defender_predicted_positions={},
             )
     else:
-        chosen = max(options, key=lambda o: stall_weighted_score(o,req.stall_count))
+        chosen = max(options, key=lambda o: stall_weighted_score(o, req.stall_count))
 
     # Decide outcome: defer to the per-option outcome computed in evaluate_throw.
     margin = chosen.defender_arrival - chosen.receiver_arrival
@@ -1010,16 +1220,25 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
         )
     else:
         detail = ""
+    if chosen.release_delay > 0:
+        detail = f"Held {chosen.release_delay:.2f} s for the cut. " + detail
 
-    # Predicted positions at flight_time
+    # From here on, everyone starts where they are at the release.
+    off_lookup, def_lookup = at_release[chosen.release_delay]
+
+    # Predicted positions at flight_time. Everyone moves by the same rule the
+    # catch physics uses: start from standing, accelerate to top speed.
+    # Defenders also react REACTION_DELAY late, as in the contest above.
     t = chosen.flight_time
     rec_pos = {}
     for o in off_lookup.values():
         if o.direction is None or o.is_handler:
             rec_pos[o.id] = [o.x, o.y]
         else:
-            nx = o.x + math.cos(o.direction) * req.player_speed * t
-            ny = o.y + math.sin(o.direction) * req.player_speed * t
+            nx, ny = receiver_position_at(
+                o.x, o.y, math.cos(o.direction), math.sin(o.direction),
+                t, req.player_speed, getattr(o, "accel", DEFAULT_ACCEL), o.head_start,
+            )
             nx, ny = clamp_to_field(nx, ny)
             rec_pos[o.id] = [nx, ny]
 
@@ -1027,8 +1246,17 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
     # invert mapping
     inv = {v: k for k, v in matchups.items()}
     anchors = _ANCHORS.get(req.scheme, {}) if req.scheme != "man" else {}
+    catch_owner = zone_owner(chosen.catch_x, chosen.catch_y) if req.scheme == "cup" else None
+    cutter_ends = [tuple(xy) for o_id, xy in rec_pos.items() if not off_lookup[o_id].is_handler]
     for d in def_lookup.values():
-        if req.scheme != "man" and d.id in anchors:
+        if req.scheme == "cup":
+            if d.id in _ZONE["cup"]:
+                tx, ty = d.x, d.y  # the cup stays on the handler
+            elif d.id == catch_owner:
+                tx, ty = chosen.catch_x, chosen.catch_y  # goes for the disc in their area
+            else:
+                tx, ty = zone_target(d.id, cutter_ends)
+        elif req.scheme != "man" and d.id in anchors:
             tx, ty = anchors[d.id]
         else:
             target_off_id = inv.get(d.id)
@@ -1036,10 +1264,13 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
                 tx, ty = rec_pos[target_off_id]
             else:
                 tx, ty = d.x, d.y
-        # run toward predicted target, capped by speed*t
+        # run toward predicted target, but only as far as they can get in t
         dx, dy = tx - d.x, ty - d.y
         dd = math.hypot(dx, dy)
-        max_d = req.player_speed * t
+        max_d = distance_covered(
+            t - REACTION_DELAY, req.player_speed, getattr(d, "accel", DEFAULT_ACCEL),
+            momentum(d, tx, ty),
+        )
         if dd > max_d and dd > 0:
             tx = d.x + dx / dd * max_d
             ty = d.y + dy / dd * max_d
@@ -1053,8 +1284,13 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
         options=options,
         receiver_predicted_positions=rec_pos,
         defender_predicted_positions=def_pos,
+        release_positions={p.id: [p.x, p.y] for p in [*off_lookup.values(), *def_lookup.values()]},
         scheme=req.scheme,
-        stall_count=(0.0 if outcome == "catch" else min(10.0, req.stall_count + 1.0)),
+        # Holding the disc uses up the count; a completion resets it.
+        stall_count=(
+            0.0 if outcome == "catch"
+            else min(10.0, req.stall_count + chosen.release_delay + 1.0)
+        ),
         force=req.force,
     )
 
