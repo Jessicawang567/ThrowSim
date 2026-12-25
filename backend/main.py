@@ -31,12 +31,18 @@ from __future__ import annotations
 
 import functools
 import math
+import secrets
+from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from db import Play, engine
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -1571,6 +1577,73 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
         ),
         force=req.force,
     )
+
+
+# ---------------------------------------------------------------------------
+# Saved plays: save a setup, load it again by id, list the newest
+
+class PlayIn(BaseModel):
+    """What the browser sends to save a play."""
+    # Trim spaces before checking the length, so "   " counts as empty.
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=80)
+    data: Dict[str, Any]  # the whole setup; the frontend decides what goes in
+
+
+class PlaySummary(BaseModel):
+    """One line in the saved-plays list (no setup, so the list stays small)."""
+    # Let Pydantic read a SQLAlchemy Play object's attributes (play.id, ...).
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    created_at: datetime
+
+
+class PlayOut(PlaySummary):
+    """A full saved play: the summary plus the setup."""
+    data: Dict[str, Any]
+
+
+# Ids go in share links, so leave out characters that look alike (0/o, 1/l).
+ID_CHARS = "abcdefghijkmnpqrstuvwxyz23456789"
+ID_LENGTH = 6  # 32^6, about a billion ids
+RECENT_PLAYS = 20
+
+
+def new_play_id() -> str:
+    # secrets, not random: ids can't be guessed, and an id is all it takes
+    # to open a play.
+    return "".join(secrets.choice(ID_CHARS) for _ in range(ID_LENGTH))
+
+
+@app.post("/api/plays", response_model=PlayOut, status_code=201)
+def save_play(play_in: PlayIn) -> PlayOut:
+    with Session(engine) as session:
+        play_id = new_play_id()
+        while session.get(Play, play_id) is not None:  # taken: very rare
+            play_id = new_play_id()
+        play = Play(id=play_id, name=play_in.name, data=play_in.data)
+        session.add(play)
+        session.commit()
+        return PlayOut.model_validate(play)
+
+
+@app.get("/api/plays/{play_id}", response_model=PlayOut)
+def load_play(play_id: str) -> PlayOut:
+    with Session(engine) as session:
+        play = session.get(Play, play_id)
+        if play is None:
+            raise HTTPException(status_code=404, detail="Play not found")
+        return PlayOut.model_validate(play)
+
+
+@app.get("/api/plays", response_model=List[PlaySummary])
+def list_plays() -> List[PlaySummary]:
+    with Session(engine) as session:
+        newest = select(Play).order_by(Play.created_at.desc()).limit(RECENT_PLAYS)
+        return [PlaySummary.model_validate(p) for p in session.scalars(newest)]
 
 
 if __name__ == "__main__":
