@@ -20,7 +20,7 @@ export interface ThrowOption {
   catch_probability: number;
   yards_gained: number;
   expected_value: number;
-  throw_type: "backhand" | "flick" | "hammer" | "scoober";
+  throw_type: string; // backhand, flick, hammer, scoober, or an _io / _oi variant
   outcome:
     | "catch"
     | "block"
@@ -30,6 +30,8 @@ export interface ThrowOption {
     | "callahan";
   flight_path: [number, number][];
   release_delay: number; // seconds the thrower held the disc while the cut developed
+  defender_beat: boolean; // the cutter started ahead of their defender along the cut
+  into_space: boolean; // a floaty throw led into space for the cutter to run onto
 }
 
 export type Scheme = "man" | "zone" | "cup";
