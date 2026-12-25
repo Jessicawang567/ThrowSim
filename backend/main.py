@@ -29,6 +29,7 @@ Simulator pipeline
 
 from __future__ import annotations
 
+import functools
 import math
 from enum import Enum
 from typing import Dict, List, Literal, Optional, Tuple
@@ -49,6 +50,12 @@ DISC_SPEED = 22.0      # m/s typical fast throw average (legacy / fallback)
 DEFENDER_REACH = 1.2   # meters: how close a defender must be to D the disc
 RECEIVER_REACH = 1.5
 REACTION_DELAY = 0.15  # seconds defender reaction handicap (world-class but human)
+# Defenders don't know the play. Only the one guarding the receiver is watching
+# for that throw; everyone else (the mark included) first has to read where the
+# disc is going.
+READ_DELAY = 0.5
+LUNGE_M = 1.0     # a disc within one big step past arm's reach needs no reading: just lunge
+BEAT_MIN_P = 0.9  # catch chance when the cutter has their defender beat
 DEFAULT_REACH_HEIGHT = 2.4  # m: standing reach (~2.1m) + small jump (~0.3m)
 VERTICAL_TOLERANCE = 0.4    # m: how much above reach is still contestable (lay-out)
 
@@ -380,26 +387,44 @@ def throw_to_point(
     aim_y: float,
     throw: ThrowType,
     wind: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    speed: Optional[float] = None,
+    aoa_range: Tuple[float, float] = None,
+    dt: float = 0.02,
+    steps: int = 10,
 ) -> Tuple[float, float, float, float, List[Tuple[float, float, float]]]:
     """Fly a throw at the speed and release angle that bring the disc to the aim
     point near CATCH_HEIGHT. If no angle works (too far, too much wind), the
     closest attempt is returned and may land short or arrive too high.
-    Same return value as integrate_flight_3d."""
-    speed = release_speed_for(throw, math.hypot(aim_x - handler_x, aim_y - handler_y))
-    lo, hi = AOA_SEARCH_DEG
+    `speed` overrides the usual power for this distance (used for floaty
+    hucks). Same return value as integrate_flight_3d."""
+    if speed is None:
+        speed = release_speed_for(throw, math.hypot(aim_x - handler_x, aim_y - handler_y))
+    lo, hi = aoa_range or AOA_SEARCH_DEG
     # Arrival height rises with release angle, so bisect on the angle.
-    for _ in range(10):
+    for _ in range(steps):
         mid = 0.5 * (lo + hi)
-        flight = integrate_flight_3d(
-            handler_x, handler_y, aim_x, aim_y, throw, wind=wind, speed=speed, aoa_deg=mid
-        )
-        if abs(flight[2] - CATCH_HEIGHT) < 0.05:
+        flight = integrate_flight_3d(handler_x, handler_y, aim_x, aim_y, throw, dt=dt,
+                                     wind=wind, speed=speed, aoa_deg=mid)
+        # A throw that sinks to the grass mid-flight and lifts back up isn't a
+        # real throw (and anyone nearby could pick it off): treat it as too low.
+        too_low = flight[2] < CATCH_HEIGHT or _skims_grass(flight[4])
+        if not too_low and flight[2] - CATCH_HEIGHT < 0.05:
             break
-        if flight[2] < CATCH_HEIGHT:
+        if too_low:
             lo = mid
         else:
             hi = mid
     return flight
+
+
+MIN_MIDFLIGHT_HEIGHT = 1.0  # m: a real throw stays at least this high until it comes down
+
+
+def _skims_grass(samples: List[Tuple[float, float, float]]) -> bool:
+    """True if the disc drops below MIN_MIDFLIGHT_HEIGHT before the last fifth
+    of its flight (where it is coming down to the catcher)."""
+    cut = int(len(samples) * 0.8)
+    return any(z < MIN_MIDFLIGHT_HEIGHT for _, _, z in samples[:cut])
 
 
 # Back-compat wrappers — both names route to the 3D integrator so that
@@ -479,6 +504,10 @@ class ThrowOption(BaseModel):
     flight_path: List[List[float]] = []
     # Seconds the thrower held the disc while the cuts developed.
     release_delay: float = 0.0
+    # The cutter started ahead of their defender along the cut (see BEAT_MIN_P).
+    defender_beat: bool = False
+    # A floaty throw led into space ahead of the cutter, not the fastest throw.
+    into_space: bool = False
 
 
 class SimulateResponse(BaseModel):
@@ -722,6 +751,31 @@ def find_catch_point(
     throw: ThrowType,
     wind: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> Tuple[float, float, float, float, List[Tuple[float, float, float]]]:
+    """Cached front for _find_catch_point: the same throw comes up many times
+    in one simulate (a receiver standing still looks the same at every hold)."""
+    return _find_catch_point_cached(
+        handler.x, handler.y, receiver.x, receiver.y, receiver.direction,
+        receiver.head_start, getattr(receiver, "accel", DEFAULT_ACCEL),
+        player_speed, throw, tuple(wind),
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _find_catch_point_cached(hx, hy, rx0, ry0, direction, head_start, accel,
+                             player_speed, throw, wind):
+    handler = Player(id="_h", team="offense", x=hx, y=hy)
+    receiver = Player(id="_r", team="offense", x=rx0, y=ry0, direction=direction,
+                      head_start=head_start, accel=accel)
+    return _find_catch_point(handler, receiver, player_speed, throw, wind)
+
+
+def _find_catch_point(
+    handler: Player,
+    receiver: Player,
+    player_speed: float,
+    throw: ThrowType,
+    wind: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> Tuple[float, float, float, float, List[Tuple[float, float, float]]]:
     """Iteratively solve the lead-pass equation with the time-stepped
     integrator. We pick an aim point, integrate the flight, then the catch
     point is the integrator's endpoint (which includes lateral curvature).
@@ -736,6 +790,7 @@ def find_catch_point(
     accel = getattr(receiver, "accel", DEFAULT_ACCEL)
 
     rx, ry = receiver.x, receiver.y
+
     # initial guess: aim at receiver, no lead
     aim_x, aim_y = rx, ry
     end_x, end_y, end_z, t, samples = throw_to_point(
@@ -755,6 +810,57 @@ def find_catch_point(
         if abs(end_x - lead_x) < 0.1 and abs(end_y - lead_y) < 0.1:
             break
     return end_x, end_y, end_z, t, samples
+
+
+# Throwing into space: instead of the fastest throw to where the cutter will be,
+# the thrower can float a slower, higher throw further ahead so the cutter runs
+# onto it (a huck to someone taking off from the back of the stack).
+LEAD_EXTRA_S = (1.0, 2.2)       # extra hang time tried on top of the fast throw
+MAX_FLIGHT_S = 5.5
+LEAD_AOA_DEG = (-10.0, 16.0)    # a floaty throw may go up at a steeper angle
+LEAD_MISS_M = 1.5               # how close to the spot a lead throw must arrive
+
+
+def _aimed_flight(handler: Player, px: float, py: float, throw: ThrowType,
+                  wind, speed: float, dt: float, steps: int, aim=None):
+    """A throw at `speed` that lands at (px, py), correcting the aim for the
+    curve. Returns (flight or None if it can't get there catchable, aim used).
+    Passing the aim from a similar throw saves most of the correcting."""
+    aim_x, aim_y = aim or (px, py)
+    for _ in range(3):
+        fl = throw_to_point(handler.x, handler.y, aim_x, aim_y, throw, wind=wind,
+                            speed=speed, aoa_range=LEAD_AOA_DEG, dt=dt, steps=steps)
+        ex, ey = fl[0], fl[1]
+        if math.hypot(ex - px, ey - py) < LEAD_MISS_M * 0.5:
+            break
+        aim_x += px - ex
+        aim_y += py - ey
+    ex, ey, ez = fl[0], fl[1], fl[2]
+    if math.hypot(ex - px, ey - py) > LEAD_MISS_M or not (0.3 < ez <= DEFAULT_REACH_HEIGHT):
+        return None, (aim_x, aim_y)
+    return fl, (aim_x, aim_y)
+
+
+def lead_throw(handler: Player, px: float, py: float, t_target: float, throw: ThrowType,
+               wind=(0.0, 0.0, 0.0)):
+    """The slowest-needed throw that reaches (px, py) at catch height in about
+    `t_target` seconds, or None if no throw of this type can do it."""
+    lo = MIN_THROW_SPEED
+    hi = float(THROW_PARAMS[throw]["release_speed"])
+    best_speed, best_aim, aim = None, None, None
+    # Flight time goes down as speed goes up, so bisect on the speed. A coarse
+    # time step keeps the search quick; the final flight is flown at full detail.
+    for _ in range(4):
+        mid = 0.5 * (lo + hi)
+        fl, aim = _aimed_flight(handler, px, py, throw, wind, mid, dt=0.05, steps=6, aim=aim)
+        if fl is None or fl[3] > t_target:
+            lo = mid  # can't reach it, or gets there late: throw harder
+        else:
+            hi, best_speed, best_aim = mid, mid, aim
+    if best_speed is None:
+        return None
+    return _aimed_flight(handler, px, py, throw, wind, best_speed, dt=0.02, steps=10,
+                         aim=best_aim)[0]
 
 
 def catch_probability(
@@ -777,23 +883,37 @@ def _defender_intercept(
     samples: List[Tuple[float, float, float]],
     dt: float,
     player_speed: float,
+    reaction: float = REACTION_DELAY,
+    ahead_of=None,
 ) -> Optional[Tuple[int, float, Tuple[float, float, float]]]:
     """Walk the disc path and check whether the defender can physically reach
     any point on the path BEFORE the disc passes that point, AND the disc is
     within the defender's vertical reach. Returns (sample_index, time, point).
+    `reaction` is how long they take to start moving after the release.
+    `ahead_of` = (x, y, ux, uy): a cutter who has this defender beat. Path
+    points ahead of that cutter along their cut are out of the defender's reach.
     """
     reach = getattr(defender, "reach_height", DEFAULT_REACH_HEIGHT)
     accel = getattr(defender, "accel", DEFAULT_ACCEL)
     for i, (px, py, pz) in enumerate(samples):
         t_disc = i * dt
+        if ahead_of is not None:
+            ax, ay, ux, uy = ahead_of
+            if (px - ax) * ux + (py - ay) * uy > 0.0:
+                continue
         d_dist = dist(defender.x, defender.y, px, py)
         # Same rule as everyone else: react late, then sprint from standing.
         # They only need to get within arm's reach of the disc, not onto it.
         run = max(0.0, d_dist - DEFENDER_REACH)
-        t_def = (
-            receiver_run_time(run, player_speed, accel, head_start=momentum(defender, px, py))
-            + REACTION_DELAY
-        )
+        # Already within arm's reach (a hand block on the release, or standing
+        # in the lane): no need to read the throw, the disc comes to them.
+        if run <= 0.0:
+            t_def = 0.0
+        else:
+            t_def = (
+                receiver_run_time(run, player_speed, accel, head_start=momentum(defender, px, py))
+                + (REACTION_DELAY if run <= LUNGE_M else reaction)
+            )
         # vertical contestability: disc must be within reach + small tolerance
         if pz > reach + VERTICAL_TOLERANCE:
             continue
@@ -810,10 +930,15 @@ def evaluate_throw(
     player_speed: float,
     throw: ThrowType,
     wind: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    flight=None,
+    beaten: bool = False,
 ) -> ThrowOption:
-    cx, cy, cz, flight_time, samples = find_catch_point(
-        handler, receiver, player_speed, throw, wind=wind
-    )
+    """Score one throw. `flight` is a ready-made throw (a floaty lead pass);
+    without it the fastest throw to the cutter is used. `beaten` means the
+    cutter started ahead of `defender` along their cut."""
+    if flight is None:
+        flight = find_catch_point(handler, receiver, player_speed, throw, wind=wind)
+    cx, cy, cz, flight_time, samples = flight
     dt_sample = 0.02
 
     receiver_run_dist = dist(receiver.x, receiver.y, cx, cy)
@@ -857,6 +982,17 @@ def evaluate_throw(
         defender_can_reach_height = False
 
     p = catch_probability(receiver_arrival, defender_arrival, receiver_reach_time)
+    # Beat: the cutter started ahead of their defender and the throw leads them
+    # further ahead. The defender is chasing from behind and can't get there.
+    led_ahead = False
+    if receiver.direction is not None:
+        led_ahead = (
+            (cx - receiver.x) * math.cos(receiver.direction)
+            + (cy - receiver.y) * math.sin(receiver.direction)
+        ) > 0.0
+    has_beat = beaten and defender is not None and led_ahead
+    if has_beat and receiver_can_play:
+        p = max(p, BEAT_MIN_P)
     if not receiver_can_play:
         # disc sails over the receiver, lands first, or can't be run down
         p = min(p, 0.05)
@@ -882,7 +1018,17 @@ def evaluate_throw(
     if outcome == "catch":
         best_intercept = None
         for d in all_defenders:
-            ic = _defender_intercept(d, samples, dt_sample, player_speed)
+            guarding = defender is not None and d.id == defender.id
+            # Beaten: they can still block the lane behind the cutter, but
+            # can't win the race to anything ahead of them.
+            ahead_of = None
+            if guarding and has_beat:
+                ahead_of = (receiver.x, receiver.y,
+                            math.cos(receiver.direction), math.sin(receiver.direction))
+            ic = _defender_intercept(
+                d, samples, dt_sample, player_speed,
+                reaction=REACTION_DELAY if guarding else READ_DELAY, ahead_of=ahead_of,
+            )
             if ic is not None:
                 if best_intercept is None or ic[1] < best_intercept[1]:
                     best_intercept = ic + (d,)
@@ -907,7 +1053,7 @@ def evaluate_throw(
             outcome = "incomplete"  # nobody needed to defend it
         elif p < 0.35:
             outcome = "block"
-        elif p < 0.6:
+        elif p < CATCH_P:
             outcome = "incomplete"
 
     yards_gained = cx - handler.x
@@ -939,6 +1085,7 @@ def evaluate_throw(
         throw_type=throw.value,
         outcome=outcome,  # type: ignore[arg-type]
         flight_path=[[s[0], s[1]] for s in samples[::3]],  # decimate, ground projection
+        defender_beat=has_beat,
     )
 
 
@@ -978,6 +1125,28 @@ def stall_weighted_score(option: ThrowOption, stall_count: float) -> float:
     """
     w = min(max(stall_count / 10.0, 0.0), 1.0)
     return (1 - w) * option.expected_value + w * option.catch_probability
+
+# A throw with at least this catch chance is completed (the sim has no dice:
+# the outcome follows from the chance). 35% up to this is incomplete, below is a D.
+CATCH_P = 0.5
+
+# How "AI picks" chooses: the throw that gains the most ground among the safe
+# ones (at least AI_SAFE_P to be caught). If none is that safe, the one most
+# likely to be caught. From AI_URGENT_STALL on, the thrower just wants it
+# caught: highest chance first.
+AI_SAFE_P = 0.75
+AI_URGENT_STALL = 8.0
+
+
+def throw_preference(option: ThrowOption, stall_count: float) -> Tuple[float, float, float]:
+    """Sort key for throws: a bigger key is a better throw (see AI_SAFE_P)."""
+    p, gain = option.catch_probability, option.yards_gained
+    if stall_count >= AI_URGENT_STALL:
+        return (0.0, p, gain)
+    if p >= AI_SAFE_P:
+        return (1.0, gain, p)  # safe: more ground is better
+    return (0.0, p, gain)      # not safe: more likely to be caught is better
+
 
 # How long the thrower may hold the disc while the cuts develop (seconds).
 # Only waits that keep the stall count under 10 are tried.
@@ -1100,6 +1269,29 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
             }[t]
         return t
 
+    # If a throw curves into a defender, a thrower would use the other release
+    # (curving the other way): the other hand, or the other edge if forced.
+    mirror = {
+        ThrowType.backhand: ThrowType.flick, ThrowType.flick: ThrowType.backhand,
+        ThrowType.backhand_io: ThrowType.flick_io, ThrowType.flick_io: ThrowType.backhand_io,
+        ThrowType.backhand_oi: ThrowType.flick_oi, ThrowType.flick_oi: ThrowType.backhand_oi,
+        ThrowType.hammer: ThrowType.scoober, ThrowType.scoober: ThrowType.hammer,
+    }
+    other_edge = {
+        ThrowType.backhand_io: ThrowType.backhand_oi, ThrowType.backhand_oi: ThrowType.backhand_io,
+        ThrowType.flick_io: ThrowType.flick_oi, ThrowType.flick_oi: ThrowType.flick_io,
+        ThrowType.backhand: ThrowType.backhand_oi, ThrowType.flick: ThrowType.flick_oi,
+    }
+
+    def other_throws(t: ThrowType) -> List[ThrowType]:
+        out = []
+        for alt in (mirror.get(t), other_edge.get(t)):
+            if alt is not None:
+                alt = apply_force(alt)
+                if alt != t and alt not in out:
+                    out.append(alt)
+        return out
+
     # The thrower may hold the disc while the cuts develop, as long as the
     # stall count stays under 10. Work out where everyone is for each wait.
     waits = [w for w in WAIT_OPTIONS if w == 0.0 or req.stall_count + w < 10.0]
@@ -1108,42 +1300,119 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
         for w in waits
     }
 
+    # Judge every option at today's stall count, so holding longer is never
+    # rewarded for itself. Compare with throw_preference: bigger is better.
+    def score(opt: ThrowOption) -> Tuple[float, float, float]:
+        return throw_preference(opt, req.stall_count)
+
+    # Beat: a cutter who starts ahead of a defender along their cut (in the
+    # setup, before anyone moves) has that defender beat.
+    def is_beaten(o_id: str, d_id: Optional[str]) -> bool:
+        o, d = off_lookup.get(o_id), def_lookup.get(d_id or "")
+        if o is None or d is None or o.direction is None:
+            return False
+        return (o.x - d.x) * math.cos(o.direction) + (o.y - d.y) * math.sin(o.direction) > 0.0
+
+    def score_throw(w: float, o_id: str, aim: Tuple[float, float], flight=None,
+                    throw: Optional[ThrowType] = None) -> ThrowOption:
+        """Evaluate a throw to `o_id` after holding `w` seconds. `aim` picks the
+        throw type unless `throw` is given; `flight` is a ready-made lead pass
+        (None = fastest throw)."""
+        off_rel, def_rel = at_release[w]
+        receiver = off_rel[o_id]
+        if req.scheme == "cup":
+            # Zone: guarded by whoever owns the area the receiver is in.
+            defender = def_rel.get(zone_owner(receiver.x, receiver.y))
+        else:
+            defender = def_rel.get(matchups.get(o_id, ""), None)
+        if throw is None:
+            throw = apply_force(best_throw_type(handler, *aim))
+        defenders = list(def_rel.values())
+
+        def run(d: Optional[Player]) -> ThrowOption:
+            return evaluate_throw(
+                handler, receiver, d, defenders, req.player_speed, throw, wind=wind_t,
+                flight=flight, beaten=is_beaten(o_id, d.id if d else None),
+            )
+
+        opt = run(defender)
+        if req.scheme == "cup":
+            # If the disc arrives in a different area, the cutter has been
+            # handed off: the contest is against that area's defender.
+            owner = def_rel.get(zone_owner(opt.catch_x, opt.catch_y))
+            if owner is not None and (defender is None or owner.id != defender.id):
+                opt = run(owner)
+        opt.release_delay = w
+        opt.into_space = flight is not None
+        return opt
+
+    def picked_off(opt: ThrowOption) -> bool:
+        return opt.outcome in ("interception", "callahan")
+
+    def fast_throw(w: float, o_id: str, try_others: bool = False) -> ThrowOption:
+        """The fastest throw to `o_id` after holding `w` seconds. With
+        `try_others`, switch to the other release if the usual one is picked off."""
+        receiver = at_release[w][0][o_id]
+        aim = (receiver.x, receiver.y)
+        opt = score_throw(w, o_id, aim)
+        if try_others and picked_off(opt):
+            for alt in other_throws(ThrowType(opt.throw_type)):
+                alt_opt = score_throw(w, o_id, aim, throw=alt)
+                if score(alt_opt) > score(opt):
+                    opt = alt_opt
+        return opt
+
+    def lead_options(w: float, fast: ThrowOption) -> List[ThrowOption]:
+        """Floaty throws into space further along the cut, for a cutter running
+        away from the thrower."""
+        receiver = at_release[w][0][fast.receiver_id]
+        if receiver.direction is None:
+            return []
+        ux, uy = math.cos(receiver.direction), math.sin(receiver.direction)
+        if (receiver.x - handler.x) * ux + (receiver.y - handler.y) * uy <= 0.0:
+            return []  # running back toward the thrower: no room to lead
+        out = []
+        for extra in LEAD_EXTRA_S:
+            t_target = fast.flight_time + extra
+            if t_target > MAX_FLIGHT_S:
+                break
+            px, py = receiver_position_at(
+                receiver.x, receiver.y, ux, uy, t_target, req.player_speed,
+                receiver.accel, receiver.head_start,
+            )
+            if clamp_to_field(px, py) != (px, py):
+                break  # they'd run out of field before getting there
+            first = apply_force(best_throw_type(handler, px, py))
+            for throw in [first, *other_throws(first)[:1]]:
+                fl = lead_throw(handler, px, py, t_target, throw, wind_t)
+                if fl is None:
+                    continue
+                opt = score_throw(w, fast.receiver_id, (px, py), flight=fl, throw=throw)
+                out.append(opt)
+                if not picked_off(opt):
+                    break  # only try the other releases if this one is picked off
+        return out
+
     # For each receiver, try every wait and keep the one that scores best.
+    # On a tie the shorter hold (tried first) wins.
+
     options: List[ThrowOption] = []
     for o in players:
         if o.team != "offense" or o.id == handler.id:
             continue
-        best: Optional[ThrowOption] = None
-        best_score = -math.inf
+        fast_by_wait = {}
         for w in waits:
-            off_rel, def_rel = at_release[w]
-            receiver = off_rel[o.id]
-            if req.scheme == "cup":
-                # Zone: guarded by whoever owns the area the receiver is in.
-                defender = def_rel.get(zone_owner(receiver.x, receiver.y))
-            else:
-                defender = def_rel.get(matchups.get(o.id, ""), None)
-            throw = apply_force(best_throw_type(handler, receiver.x, receiver.y))
-            opt = evaluate_throw(
-                handler, receiver, defender, list(def_rel.values()), req.player_speed, throw,
-                wind=wind_t,
-            )
-            if req.scheme == "cup":
-                # If the disc arrives in a different area, the cutter has been
-                # handed off: the contest is against that area's defender.
-                owner = def_rel.get(zone_owner(opt.catch_x, opt.catch_y))
-                if owner is not None and (defender is None or owner.id != defender.id):
-                    opt = evaluate_throw(
-                        handler, receiver, owner, list(def_rel.values()), req.player_speed,
-                        throw, wind=wind_t,
-                    )
-            opt.release_delay = w
-            # Judge every wait at today's stall count, so holding longer is
-            # never rewarded for itself; on a tie the shorter hold wins.
-            score = stall_weighted_score(opt, req.stall_count)
-            if score > best_score + 1e-9:
-                best, best_score = opt, score
-        assert best is not None
+            fast_by_wait[w] = fast_throw(w, o.id)
+        best = max(fast_by_wait.values(), key=score)  # max keeps the first on ties
+        # At the holds that matter (throwing as the cut starts, or the best
+        # hold above), also try the other release and leading into space.
+        for w in sorted({0.0, best.release_delay}):
+            other = fast_throw(w, o.id, try_others=True)
+            if score(other) > score(best):
+                best = other
+            for lead in lead_options(w, fast_by_wait[w]):
+                if score(lead) > score(best):
+                    best = lead
         options.append(best)
 
     if not options:
@@ -1170,12 +1439,19 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
                 defender_predicted_positions={},
             )
     else:
-        chosen = max(options, key=lambda o: stall_weighted_score(o, req.stall_count))
+        chosen = max(options, key=score)
 
     # Decide outcome: defer to the per-option outcome computed in evaluate_throw.
     margin = chosen.defender_arrival - chosen.receiver_arrival
     outcome = chosen.outcome
-    if outcome == "catch":
+    if outcome == "catch" and chosen.defender_beat:
+        detail = (
+            f"{chosen.receiver_id} has {chosen.defender_id} beat and catches at "
+            f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m on a {chosen.throw_type}."
+        )
+        if chosen.catch_x >= OFF_ENDZONE_X:
+            detail += " GOAL."
+    elif outcome == "catch":
         detail = (
             f"{chosen.receiver_id} catches at ({chosen.catch_x:.1f}, "
             f"{chosen.catch_y:.1f}) m on a {chosen.throw_type}. "
@@ -1220,6 +1496,8 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
         )
     else:
         detail = ""
+    if chosen.into_space:
+        detail = "Thrown into space for the cutter to run onto. " + detail
     if chosen.release_delay > 0:
         detail = f"Held {chosen.release_delay:.2f} s for the cut. " + detail
 
