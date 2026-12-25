@@ -1,11 +1,12 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { FieldCanvas, COLORS } from "./components/FieldCanvas";
 import { PlayerInspector } from "./components/PlayerInspector";
 import { ResultPanel } from "./components/ResultPanel";
+import { SavedPlays } from "./components/SavedPlays";
 import { defaultPlayers } from "./presets";
-import type { Force, Player, Scheme, SimulateResponse, Wind } from "./types";
+import type { Force, Player, PlaySummary, SavedPlay, Scheme, SimulateResponse, Wind } from "./types";
 import { FIELD_LENGTH, FIELD_WIDTH } from "./types";
-import { simulate } from "./api";
+import { listPlays, loadPlay, savePlay, simulate } from "./api";
 import { Play, RotateCcw, Bot, MousePointerClick, Loader2 } from "lucide-react";
 
 export default function App() {
@@ -24,6 +25,92 @@ export default function App() {
   // The stall count when the shown play began, so the field can count up from it.
   const [stallAtStart, setStallAtStart] = useState<number>(0);
   const [playNumber, setPlayNumber] = useState(1);
+  // Saved plays: the recent list (null while loading), the play in the
+  // address bar, and a short message after saving or loading.
+  const [savedPlays, setSavedPlays] = useState<PlaySummary[] | null>(null);
+  const [currentPlayId, setCurrentPlayId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<{ text: string; ok: boolean } | null>(null);
+
+  const refreshSavedPlays = () =>
+    listPlays()
+      .then(setSavedPlays)
+      .catch(() => setSavedPlays([])); // backend down: show an empty list, not an error
+
+  // Put ?play=<id> in the address bar (or take it out) without reloading.
+  const setPlayInUrl = (id: string | null) => {
+    setCurrentPlayId(id);
+    history.replaceState(null, "", id ? `?play=${id}` : location.pathname);
+  };
+
+  // Load a saved setup. One function for links and the list, so loading
+  // always works the same way. Anything from the old play is cleared, and
+  // fields an older saved play might lack fall back to defaults.
+  const applySetup = (play: SavedPlay) => {
+    const d = play.data;
+    if (!Array.isArray(d?.players)) throw new Error("That saved play is damaged");
+    setPlayers(d.players);
+    setScheme(d.scheme ?? "man");
+    setForce(d.force ?? "none");
+    setWind(d.wind ?? { vx: 0, vy: 0, vz: 0 });
+    setStallCount(d.stallCount ?? 0);
+    setSelectedId(null);
+    setTargetId(null);
+    setResult(null);
+    setError(null);
+    setPlayNumber(1);
+    setPlayInUrl(play.id);
+  };
+
+  const openPlay = async (id: string) => {
+    try {
+      applySetup(await loadPlay(id));
+      setSaveMessage({ text: "Play loaded", ok: true });
+    } catch (e) {
+      setSaveMessage({ text: e instanceof Error ? e.message : String(e), ok: false });
+    }
+  };
+
+  // Once, when the app opens: fill the list, and load the play a shared
+  // link points to (?play=<id>).
+  useEffect(() => {
+    refreshSavedPlays();
+    const id = new URLSearchParams(location.search).get("play");
+    if (id) openPlay(id);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Save, then put the share link in the address bar and on the clipboard.
+  // Returns whether it worked, so the card knows to clear the name box.
+  const onSave = async (name: string): Promise<boolean> => {
+    setSaving(true);
+    try {
+      const saved = await savePlay(name, { players, scheme, force, wind, stallCount });
+      setPlayInUrl(saved.id);
+      const link = `${location.origin}${location.pathname}?play=${saved.id}`;
+      try {
+        await navigator.clipboard.writeText(link);
+        setSaveMessage({ text: "Saved. Share link copied", ok: true });
+      } catch {
+        // Clipboard needs localhost or https (and permission); the link is
+        // still in the address bar.
+        setSaveMessage({ text: "Saved. Copy the link from the address bar", ok: true });
+      }
+      refreshSavedPlays();
+      return true;
+    } catch (e) {
+      setSaveMessage({ text: e instanceof Error ? e.message : String(e), ok: false });
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Clear the message a few seconds after it appears.
+  useEffect(() => {
+    if (!saveMessage) return;
+    const t = setTimeout(() => setSaveMessage(null), 4000);
+    return () => clearTimeout(t);
+  }, [saveMessage]);
 
   const selected = players.find((p) => p.id === selectedId) ?? null;
 
@@ -51,6 +138,7 @@ export default function App() {
     setError(null);
     setStallCount(0);
     setPlayNumber(1);
+    setPlayInUrl(null); // a fresh setup isn't the saved play any more
   };
 
   const onSimulate = async () => {
@@ -257,6 +345,14 @@ export default function App() {
             onStall={setStallCount}
             wind={wind}
             onWind={setWind}
+          />
+          <SavedPlays
+            plays={savedPlays}
+            currentId={currentPlayId}
+            saving={saving}
+            message={saveMessage}
+            onSave={onSave}
+            onOpen={openPlay}
           />
         </aside>
       </main>

@@ -70,3 +70,24 @@ export const FIELD_LENGTH = 100;
 export const FIELD_WIDTH = 37;
 export const OFF_ENDZONE_X = 82;
 export const DEF_ENDZONE_X = 18;
+
+// A saved play: the setup before the throw, so it can be loaded or shared.
+export interface PlaySetup {
+  players: Player[];
+  scheme: Scheme;
+  force: Force;
+  wind: Wind;
+  stallCount: number;
+}
+
+// Mirrors the backend's PlaySummary / PlayOut. JSON has no date type, so
+// created_at arrives as text like "2026-12-25T15:11:59".
+export interface PlaySummary {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+export interface SavedPlay extends PlaySummary {
+  data: PlaySetup;
+}
