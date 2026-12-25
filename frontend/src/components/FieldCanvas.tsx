@@ -1,5 +1,6 @@
-import { useRef, useState, useEffect } from "react";
+import { useRef, useState, useEffect, type CSSProperties } from "react";
 import type { Player, SimulateResponse } from "../types";
+import { CompletionRating } from "./CompletionRating";
 import {
   FIELD_LENGTH,
   FIELD_WIDTH,
@@ -16,6 +17,10 @@ interface Props {
   targetId: string | null;
   setTargetId: (id: string | null) => void;
   mode: "user" | "ai";
+  stall: number; // the stall count you set (shown in setup view)
+  stallAtStart: number; // the stall count when the shown play began
+  // Set up the continuation: everyone where they ended, the catcher on the disc.
+  onNextPlay: (ends: Record<string, [number, number]>, catcherId: string) => void;
 }
 
 const PX_PER_M = 9; // 100m * 9 = 900px wide
@@ -69,7 +74,9 @@ function viewFor(points: [number, number][]) {
 // Playback runs slower than real life so you can follow it (real throws last ~1 s).
 const SLOW_MOTION = 1.8;
 const MIN_PLAYBACK_MS = 1400;
+const MAX_FLIGHT_MS = 4500;
 const SETUP_MS = 900; // shortest wait shown, so zone defenders can walk to their spots
+const BANNER_MS = 1100; // the "DISC IN" banner plays before anyone moves (see tailwind.config.js)
 
 // The backend's sprint model (keep in step with main.py): from standing,
 // accelerate at ACCEL up to TOP_SPEED. A cut lasts CUT_S, then the cutter pulls
@@ -160,18 +167,76 @@ function endPositions(
   return ends;
 }
 
+// Colours (keep in step with tailwind.config.js and the legend in App.tsx).
+export const COLORS = {
+  handler: "#ffd23f",
+  offense: "#f4f8f5",
+  defense: "#ff5a4a",
+  target: "#c8f43c",
+  complete: "#c8f43c",
+  turnover: "#ff6b57",
+  ink: "#07140e",
+};
+
 const teamColor = (t: Player["team"], isHandler: boolean, isTarget: boolean) => {
   if (t === "offense") {
-    if (isHandler) return "#fde047"; // yellow
-    if (isTarget) return "#22d3ee";
-    return "#f8fafc";
+    if (isHandler) return COLORS.handler;
+    if (isTarget) return COLORS.target;
+    return COLORS.offense;
   }
-  return "#ef4444";
+  return COLORS.defense;
+};
+
+// Stall count styling: calm, then amber at 8, orange at 9, red and pulsing at 10.
+function stallStyle(n: number) {
+  if (n >= 10) return "bg-coral text-ink-950 border-coral animate-stall-pulse";
+  if (n >= 9) return "bg-orange-500 text-ink-950 border-orange-400";
+  if (n >= 8) return "bg-amber-400 text-ink-950 border-amber-300";
+  return "bg-ink-900/85 text-chalk border-ink-600";
+}
+
+// Goal confetti: pieces with random spots, colours, sizes and timings. A new
+// seed (each play or replay) gives a new shower.
+const CONFETTI_COLORS = ["#c8f43c", "#ffd23f", "#ffffff", "#ff6b57", "#7ee0b0"];
+function Confetti({ seed }: { seed: number }) {
+  let s = seed % 2147483647 || 1;
+  const rand = () => (s = (s * 16807) % 2147483647) / 2147483647; // small seeded random
+  const pieces = Array.from({ length: 90 }, (_, i) => {
+    const w = 0.35 + rand() * 0.4; // rem
+    const style = {
+      left: `${rand() * 100}%`,
+      width: `${w}rem`,
+      height: `${w * (rand() < 0.5 ? 0.45 : 1.4)}rem`,
+      background: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
+      borderRadius: rand() < 0.3 ? "50%" : "2px",
+      animationDuration: `${2.2 + rand() * 1.6}s`,
+      animationDelay: `${rand() * 0.6}s`,
+      "--drift": `${(rand() - 0.5) * 8}rem`,
+      "--spin": `${(rand() - 0.5) * 1440}deg`,
+    } as CSSProperties;
+    return <span key={i} className="confetti-piece" style={style} />;
+  });
+  return (
+    <div className="pointer-events-none absolute inset-0 z-30 overflow-hidden" aria-hidden>
+      {pieces}
+    </div>
+  );
+}
+
+const OUTCOME_TEXT: Record<string, string> = {
+  catch: "Caught",
+  block: "Blocked",
+  incomplete: "Incomplete",
+  out_of_bounds: "Out of bounds",
+  interception: "Intercepted",
+  callahan: "Callahan!",
 };
 
 export function FieldCanvas(props: Props) {
-  const { players, setPlayers, selectedId, setSelectedId, result, targetId, setTargetId, mode } =
-    props;
+  const {
+    players, setPlayers, selectedId, setSelectedId, result, targetId, setTargetId, mode,
+    stall, stallAtStart, onNextPlay,
+  } = props;
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [drag, setDrag] = useState<
     | { id: string; kind: "move" }
@@ -247,12 +312,20 @@ export function FieldCanvas(props: Props) {
     return Math.hypot(rx - p.x, ry - p.y) > 0.3;
   });
   const setupMs = needsSetup ? Math.max(SETUP_MS, wait * 1000 * SLOW_MOTION) : 0;
+  // Short throws play in slow motion; long hucks play near real speed so they
+  // don't drag (never longer than MAX_FLIGHT_MS unless real life is longer).
+  const realMs = (result?.chosen?.flight_time ?? 0) * 1000;
   const flightMs = result?.chosen
-    ? Math.max(MIN_PLAYBACK_MS, result.chosen.flight_time * 1000 * SLOW_MOTION)
+    ? Math.max(MIN_PLAYBACK_MS, Math.min(realMs * SLOW_MOTION, Math.max(MAX_FLIGHT_MS, realMs)))
     : 0;
+  const reducedMotion =
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const bannerMs = result?.chosen && !reducedMotion ? BANNER_MS : 0;
   const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-  const s = setupMs ? clamp01(clock / setupMs) : 1; // set-up progress, 0 to 1
-  const t = clamp01((clock - setupMs) / flightMs); // throw progress: 0 = release, 1 = arrival
+  const playClock = clock - bannerMs; // time since players started moving
+  const s = setupMs ? clamp01(playClock / setupMs) : 1; // set-up progress, 0 to 1
+  const t = clamp01((playClock - setupMs) / flightMs); // throw progress: 0 = release, 1 = arrival
 
   // A new result plays automatically.
   useEffect(() => {
@@ -266,10 +339,10 @@ export function FieldCanvas(props: Props) {
 
   // The animation loop: each frame, record how much time has passed.
   // requestAnimationFrame runs once per screen refresh (~60 a second).
-  const totalMs = setupMs + flightMs;
+  const totalMs = bannerMs + setupMs + flightMs;
   useEffect(() => {
     if (playKey === null || !totalMs) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (reducedMotion) {
       setClock(totalMs); // people who turn off motion in their OS just see the end
       return;
     }
@@ -283,7 +356,7 @@ export function FieldCanvas(props: Props) {
     setClock(0);
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame); // stop if we leave or replay
-  }, [playKey, totalMs]);
+  }, [playKey, totalMs, reducedMotion]);
 
   const playing = playKey !== null && !!result?.chosen;
   const ends = endPositions(players, result, releaseAt);
@@ -302,33 +375,112 @@ export function FieldCanvas(props: Props) {
     return [lerp(rx, ends[p.id][0], t), lerp(ry, ends[p.id][1], t)];
   };
   const disc = playing ? discAt(path, t) : null;
+  const done = playing && clock >= totalMs;
+
+  // The stall count on the field. While the thrower holds the disc it counts
+  // up live (one count per second of hold); after a catch the new thrower
+  // starts again at 0.
+  const caught = result?.outcome === "catch";
+  let liveStall = stall;
+  if (playing) {
+    liveStall = stallAtStart + wait * s;
+    if (done) liveStall = caught ? 0 : result?.stall_count ?? liveStall;
+  }
+  const stallShown = Math.min(10, Math.floor(liveStall + 1e-6));
+  const goal = caught && (result?.chosen?.catch_x ?? 0) >= OFF_ENDZONE_X;
 
   return (
-    <div className="relative">
+    // The box always has the field's shape (wider when zoomed out to show a
+    // throw that leaves the field). Small screens: full width. Large screens:
+    // as big as fits in the space App gives it (a CSS "size container"), using
+    // container units: 100cqw = its width, 100cqh = its height.
+    <div
+      className="relative mx-auto w-full overflow-hidden rounded-xl border border-ink-700 bg-ink-900 lg:w-[var(--fit-w)]"
+      style={
+        {
+          aspectRatio: `${view.w} / ${view.h}`,
+          "--fit-w": `min(100cqw, calc(100cqh * ${view.w / view.h}))`,
+        } as CSSProperties
+      }
+    >
+      {/* Scoreboard: the stall count */}
+      <div
+        key={stallShown >= 8 ? `hot-${stallShown}` : "calm"}
+        className={`absolute left-1.5 top-1.5 z-10 flex items-baseline gap-1.5 rounded-md border px-2 py-0.5 shadow-lg sm:left-3 sm:top-3 sm:gap-2 sm:rounded-lg sm:px-3 sm:py-1 transition-colors ${stallStyle(stallShown)} ${stallShown >= 8 ? "animate-pop-in" : ""}`}
+        aria-live="polite"
+      >
+        <span className="font-display text-[0.6rem] font-bold uppercase tracking-[0.16em] opacity-80 sm:text-[0.8rem]">
+          Stall
+        </span>
+        <span className="font-display text-[1.1rem] leading-none font-extrabold tabular-nums sm:text-[1.9rem]">
+          {stallShown}
+        </span>
+      </div>
+
       {result?.chosen && (
-        <div className="absolute right-2 top-2 z-10 flex gap-2 text-xs">
-          <button
-            onClick={() => setPlayKey(Date.now())}
-            className="rounded bg-slate-900/80 px-2.5 py-1 text-slate-100 ring-1 ring-slate-600 hover:bg-slate-800"
-          >
+        <div className="absolute right-1.5 top-1.5 z-10 flex gap-2 sm:right-3 sm:top-3">
+          <button onClick={() => setPlayKey(Date.now())} className="btn-ghost bg-ink-900/85">
             {playing ? "↻ Replay" : "▶ Play throw"}
           </button>
           {playing && (
-            <button
-              onClick={() => setPlayKey(null)}
-              className="rounded bg-slate-900/80 px-2.5 py-1 text-slate-100 ring-1 ring-slate-600 hover:bg-slate-800"
-            >
+            <button onClick={() => setPlayKey(null)} className="btn-ghost bg-ink-900/85">
               Back to setup
             </button>
           )}
         </div>
       )}
-    <div className="w-full overflow-x-auto rounded-lg ring-1 ring-slate-700 bg-slate-900">
+
+      {/* "DISC IN": sweeps across the middle of the field as each play starts. */}
+      {playing && bannerMs > 0 && clock < bannerMs && (
+        <div
+          key={playKey}
+          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
+        >
+          <div className="animate-banner-sweep flex items-center gap-4 bg-volt px-10 py-3 shadow-[0_0_3rem_rgba(200,244,60,0.45)]">
+            <svg viewBox="0 0 24 24" className="h-[2.4rem] w-[2.4rem]" aria-hidden>
+              <ellipse cx="12" cy="12" rx="10" ry="10" fill="#07140e" />
+              <ellipse cx="12" cy="12" rx="6" ry="6" fill="none" stroke="#c8f43c" strokeWidth="1.5" />
+            </svg>
+            <span className="font-display text-[3rem] font-extrabold uppercase italic leading-none tracking-wider text-ink-950">
+              Disc in
+            </span>
+          </div>
+        </div>
+      )}
+
+      {done && goal && playKey !== null && <Confetti key={playKey} seed={playKey} />}
+
+      {/* When the play is over: what happened, and the next play after a catch. */}
+      {done && result?.chosen && (
+        <div className="absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
+          <div className="animate-pop-in flex flex-wrap items-center justify-center gap-3 rounded-xl border border-ink-600 bg-ink-900/90 px-4 py-2 shadow-2xl backdrop-blur">
+            <span
+              className={`font-display text-[1.6rem] font-extrabold uppercase italic tracking-wide ${
+                caught ? "text-volt" : "text-coral"
+              }`}
+            >
+              {goal ? "Goal!" : OUTCOME_TEXT[result.outcome] ?? result.outcome}
+            </span>
+            <span className="h-8 w-px bg-ink-600" aria-hidden />
+            <CompletionRating p={result.chosen.catch_probability} size="sm" />
+            {caught && !goal && (
+              <button
+                onClick={() => onNextPlay(ends, result.chosen!.receiver_id)}
+                className="flex items-center gap-1.5 rounded-lg bg-volt px-4 py-1.5 font-display text-[1.05rem] font-bold uppercase tracking-wide text-ink-950 hover:bg-volt-300"
+              >
+                Next play →
+              </button>
+            )}
+            {goal && <span className="text-sm text-muted">Point over. Reset to line up again.</span>}
+          </div>
+        </div>
+      )}
+
       <svg
         ref={svgRef}
         viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`}
-        className="w-full h-auto block"
-        style={{ minWidth: 640, touchAction: "none" }}
+        className="absolute inset-0 block h-full w-full"
+        style={{ touchAction: "none" }}
       >
         {/* Out-of-bounds area, only visible when zoomed out */}
         {view.zoomed && (
@@ -336,15 +488,45 @@ export function FieldCanvas(props: Props) {
         )}
         {/* Field */}
         <rect x={0} y={0} width={W} height={H} fill="#1f6f3a" />
+        {/* Mowing stripes every 5 m, like a real pitch under the lights */}
+        {Array.from({ length: FIELD_LENGTH / 5 }, (_, i) =>
+          i % 2 ? (
+            <rect key={i} x={i * 5 * PX_PER_M} y={0} width={5 * PX_PER_M} height={H} fill="#ffffff" opacity={0.035} />
+          ) : null,
+        )}
         {/* End zones */}
-        <rect x={0} y={0} width={DEF_ENDZONE_X * PX_PER_M} height={H} fill="#174d29" />
+        <rect x={0} y={0} width={DEF_ENDZONE_X * PX_PER_M} height={H} fill="#174d29" opacity={0.85} />
         <rect
           x={OFF_ENDZONE_X * PX_PER_M}
           y={0}
           width={(FIELD_LENGTH - OFF_ENDZONE_X) * PX_PER_M}
           height={H}
           fill="#174d29"
+          opacity={0.85}
         />
+        {/* End zone lettering */}
+        {[
+          [DEF_ENDZONE_X / 2, "DEFEND"],
+          [(OFF_ENDZONE_X + FIELD_LENGTH) / 2, "ATTACK"],
+        ].map(([x, label]) => (
+          <text
+            key={label as string}
+            x={(x as number) * PX_PER_M}
+            y={H / 2}
+            transform={`rotate(-90 ${(x as number) * PX_PER_M} ${H / 2})`}
+            textAnchor="middle"
+            dominantBaseline="middle"
+            fontFamily="Barlow Condensed, sans-serif"
+            fontWeight={800}
+            fontSize={46}
+            letterSpacing={10}
+            fill="#ffffff"
+            opacity={0.08}
+            pointerEvents="none"
+          >
+            {label}
+          </text>
+        ))}
         {/* Lines */}
         <line
           x1={DEF_ENDZONE_X * PX_PER_M}
@@ -375,7 +557,7 @@ export function FieldCanvas(props: Props) {
             <polyline
               points={pathPoints(path)}
               fill="none"
-              stroke={result.outcome === "catch" ? "#22d3ee" : "#f87171"}
+              stroke={result.outcome === "catch" ? COLORS.complete : COLORS.turnover}
               strokeWidth={3}
               strokeDasharray="6 4"
               strokeLinejoin="round"
@@ -385,7 +567,7 @@ export function FieldCanvas(props: Props) {
               cy={result.chosen.catch_y * PX_PER_M}
               r={10}
               fill="none"
-              stroke={result.outcome === "catch" ? "#22d3ee" : "#f87171"}
+              stroke={result.outcome === "catch" ? COLORS.complete : COLORS.turnover}
               strokeWidth={2}
             />
           </>
@@ -400,7 +582,7 @@ export function FieldCanvas(props: Props) {
             const [ex, ey] = ends[p.id];
             const moves = Math.hypot(rx - p.x, ry - p.y) + Math.hypot(ex - rx, ey - ry);
             if (moves < 0.3) return null;
-            const color = p.team === "offense" ? "#f8fafc" : "#ef4444";
+            const color = p.team === "offense" ? COLORS.offense : COLORS.defense;
             // The trail goes via the release spot once the set-up part is done.
             const trail: [number, number][] = s < 1 ? [[p.x, p.y], now] : [[p.x, p.y], [rx, ry], now];
             return (
@@ -441,7 +623,7 @@ export function FieldCanvas(props: Props) {
                   y1={cy}
                   x2={cx + Math.cos(p.direction) * 30}
                   y2={cy + Math.sin(p.direction) * 30}
-                  stroke="#fbbf24"
+                  stroke={COLORS.target}
                   strokeWidth={3}
                   markerEnd="url(#arrow)"
                 />
@@ -451,7 +633,7 @@ export function FieldCanvas(props: Props) {
                 cy={cy}
                 r={12}
                 fill={teamColor(p.team, p.is_handler, isTarget)}
-                stroke={sel ? "#0ea5e9" : "#0f172a"}
+                stroke={sel ? COLORS.target : COLORS.ink}
                 strokeWidth={sel ? 3 : 1.5}
                 style={{ cursor: "grab", touchAction: "none" }}
                 onPointerDown={(e) => {
@@ -474,9 +656,10 @@ export function FieldCanvas(props: Props) {
                 x={cx}
                 y={cy + 4}
                 textAnchor="middle"
-                fontSize={11}
+                fontSize={13}
                 fontWeight={700}
-                fill={p.team === "offense" ? "#0f172a" : "white"}
+                fill={p.team === "offense" ? COLORS.ink : "white"}
+                fontFamily="Barlow Condensed, sans-serif"
                 pointerEvents="none"
               >
                 {p.id}
@@ -496,8 +679,8 @@ export function FieldCanvas(props: Props) {
             }) scale(${1 + 0.45 * Math.sin(Math.PI * t)})`}
             pointerEvents="none"
           >
-            <circle r={7} fill="#f8fafc" stroke="#0f172a" strokeWidth={1.5} />
-            <circle r={4} fill="none" stroke="#94a3b8" strokeWidth={1} />
+            <circle r={7} fill="#ffffff" stroke={COLORS.ink} strokeWidth={1.5} />
+            <circle r={4} fill="none" stroke="#8aa597" strokeWidth={1} />
           </g>
         )}
 
@@ -511,11 +694,10 @@ export function FieldCanvas(props: Props) {
             markerHeight="6"
             orient="auto-start-reverse"
           >
-            <path d="M 0 0 L 10 5 L 0 10 z" fill="#fbbf24" />
+            <path d="M 0 0 L 10 5 L 0 10 z" fill={COLORS.target} />
           </marker>
         </defs>
       </svg>
-    </div>
     </div>
   );
 }

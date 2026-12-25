@@ -2,5 +2,68 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Everything in Tailwind is sized in rem (1rem = the root font size), so
+   growing the root font with the window scales text, buttons and spacing
+   together: 14px on a laptop, ~17px at 1920 wide, ~29px on a 4K screen. */
+html {
+  font-size: clamp(14px, 0.6vw + 6px, 30px);
+}
+
 html, body, #root { height: 100%; }
-body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+
+body {
+  @apply bg-ink-950 text-chalk font-sans antialiased;
+  /* Stadium lights: soft glows from above the field. */
+  background-image:
+    radial-gradient(60rem 30rem at 15% -10%, rgba(200, 244, 60, 0.07), transparent 60%),
+    radial-gradient(60rem 30rem at 85% -10%, rgba(120, 220, 170, 0.07), transparent 60%);
+  background-attachment: fixed;
+}
+
+@layer components {
+  /* A small uppercase label, like the captions on a scoreboard. */
+  .eyebrow {
+    @apply font-display text-[0.8rem] font-semibold uppercase tracking-[0.14em] text-muted;
+  }
+  .panel {
+    @apply rounded-xl border border-ink-700/80 bg-ink-900/80 backdrop-blur;
+  }
+  /* Segmented control: a row of buttons where one is chosen. */
+  .seg {
+    @apply flex rounded-lg border border-ink-600 bg-ink-850 p-0.5;
+  }
+  .seg-btn {
+    @apply flex items-center gap-1.5 rounded-md px-2.5 py-1 font-display text-[0.95rem] font-semibold uppercase tracking-wide text-muted transition-colors hover:text-chalk;
+  }
+  .seg-btn-on {
+    @apply bg-ink-600 text-chalk shadow-[inset_0_-2px_0_theme(colors.volt.DEFAULT)];
+  }
+  .btn-ghost {
+    @apply flex items-center gap-1.5 rounded-lg border border-ink-600 px-3 py-1.5 font-display text-[0.95rem] font-semibold uppercase tracking-wide text-muted transition-colors hover:border-ink-500 hover:text-chalk;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-banner-sweep,
+  .animate-stall-pulse,
+  .animate-pop-in {
+    animation: none !important;
+  }
+}
+
+/* Goal confetti: each piece falls from above the field to below it, drifting
+   sideways and spinning by its own amount (set per piece in FieldCanvas.tsx). */
+@keyframes confetti-fall {
+  0% { top: -6%; transform: translateX(0) rotate(0deg); opacity: 1; }
+  85% { opacity: 1; }
+  100% { top: 106%; transform: translateX(var(--drift)) rotate(var(--spin)); opacity: 0; }
+}
+.confetti-piece {
+  position: absolute;
+  animation-name: confetti-fall;
+  animation-timing-function: cubic-bezier(0.25, 0.6, 0.5, 1);
+  animation-fill-mode: both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .confetti-piece { display: none; }
+}

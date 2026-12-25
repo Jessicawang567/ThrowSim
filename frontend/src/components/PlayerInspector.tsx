@@ -17,7 +17,7 @@ function NumberField({ value, onCommit }: { value: number; onCommit: (v: number)
         if (Number.isFinite(v)) onCommit(v);
       }}
       onBlur={() => setText(null)}
-      className="mt-1 w-full rounded bg-slate-800 px-2 py-1 text-white ring-1 ring-slate-700"
+      className="mt-1 w-full rounded-md border border-ink-600 bg-ink-850 px-2 py-1 font-display text-[1rem] font-semibold tabular-nums text-chalk focus:border-volt focus:outline-none"
     />
   );
 }
@@ -29,62 +29,73 @@ interface Props {
   onDelete: (id: string) => void;
 }
 
-const DIRS: { label: string; rad: number }[] = [
-  { label: "→ deep", rad: 0 },
-  { label: "↗ deep, toward top sideline", rad: -Math.PI / 4 },
-  { label: "↑ across, to top sideline", rad: -Math.PI / 2 },
-  { label: "↖ under, toward top", rad: -(3 * Math.PI) / 4 },
-  { label: "← under (back to the thrower)", rad: Math.PI },
-  { label: "↙ under, toward bottom", rad: (3 * Math.PI) / 4 },
-  { label: "↓ across, to bottom sideline", rad: Math.PI / 2 },
-  { label: "↘ deep, toward bottom sideline", rad: Math.PI / 4 },
+// The eight run directions, laid out like a compass on screen (3 x 3 grid,
+// "stand still" in the middle). Angles are in radians from "deep" (to the
+// right on screen). SVG y grows downward, so negative angles point up the
+// screen, toward the top sideline.
+const COMPASS: ({ arrow: string; label: string; rad: number } | null)[] = [
+  { arrow: "↖", label: "Under, toward the top sideline", rad: -(3 * Math.PI) / 4 },
+  { arrow: "↑", label: "Across, to the top sideline", rad: -Math.PI / 2 },
+  { arrow: "↗", label: "Deep, toward the top sideline", rad: -Math.PI / 4 },
+  { arrow: "←", label: "Under (back to the thrower)", rad: Math.PI },
+  null, // stand still
+  { arrow: "→", label: "Deep", rad: 0 },
+  { arrow: "↙", label: "Under, toward the bottom sideline", rad: (3 * Math.PI) / 4 },
+  { arrow: "↓", label: "Across, to the bottom sideline", rad: Math.PI / 2 },
+  { arrow: "↘", label: "Deep, toward the bottom sideline", rad: Math.PI / 4 },
 ];
-// Angles are in radians from "deep" (to the right on screen). SVG y grows
-// downward, so negative angles point up the screen, toward the top sideline.
+
+const sameAngle = (a: number, b: number) =>
+  Math.abs(((a - b + 3 * Math.PI) % (2 * Math.PI)) - Math.PI) < 0.01;
 
 export function PlayerInspector({ player, onChange, onMakeHandler, onDelete }: Props) {
   if (!player) {
     return (
-      <div className="rounded-lg ring-1 ring-slate-700 bg-slate-900 p-4 text-sm text-slate-400">
-        Select a player on the field to inspect or assign a running direction.
-        <div className="mt-2 text-xs text-slate-500">
-          Tip: <span className="text-slate-300">drag</span> a player to reposition.
-          <span className="text-slate-300"> Shift-drag</span> an offensive player to set
-          its running direction. Click a non-handler offensive player to set it as the
-          throw target in user mode.
-        </div>
-      </div>
+      <section className="panel p-4">
+        <div className="eyebrow mb-2">Player</div>
+        <p className="text-[0.9rem] leading-relaxed text-muted">
+          Click a player on the field to move them precisely or set their cut.
+        </p>
+        <p className="mt-2 text-[0.8rem] leading-relaxed text-faint">
+          <span className="text-chalk">Drag</span> to reposition ·{" "}
+          <span className="text-chalk">Shift-drag</span> an offensive player to aim their cut ·
+          in <span className="text-chalk">You pick</span> mode, click a cutter to throw to them.
+        </p>
+      </section>
     );
   }
+  const current = COMPASS.find((d) => d && player.direction !== null && sameAngle(player.direction, d.rad));
+  const dirLabel =
+    player.direction === null ? "Standing still" : current ? current.label : "Custom angle (shift-drag)";
   return (
-    <div className="rounded-lg ring-1 ring-slate-700 bg-slate-900 p-4 space-y-3">
-      <div className="flex items-center justify-between">
+    <section className="panel space-y-4 p-4">
+      <div className="flex items-start justify-between">
         <div>
-          <div className="text-xs uppercase tracking-wider text-slate-400">
+          <div className="eyebrow">
             {player.team}
             {player.is_handler && " · handler"}
           </div>
-          <div className="text-lg font-semibold text-white">{player.id}</div>
+          <div className="font-display text-[2rem] font-extrabold leading-none">{player.id}</div>
         </div>
         <button
-          className="text-xs text-rose-400 hover:text-rose-300"
+          className="text-[0.8rem] text-coral hover:text-coral-300"
           onClick={() => onDelete(player.id)}
         >
-          remove
+          Remove
         </button>
       </div>
 
-      <div className="grid grid-cols-2 gap-2 text-sm">
-        <label className="text-slate-400">
-          x (m)
+      <div className="grid grid-cols-2 gap-2 text-[0.85rem]">
+        <label className="text-muted">
+          Downfield (m)
           <NumberField
             key={`${player.id}-x`}
             value={player.x}
             onCommit={(v) => onChange({ ...player, x: v })}
           />
         </label>
-        <label className="text-slate-400">
-          y (m)
+        <label className="text-muted">
+          Across (m)
           <NumberField
             key={`${player.id}-y`}
             value={player.y}
@@ -93,44 +104,43 @@ export function PlayerInspector({ player, onChange, onMakeHandler, onDelete }: P
         </label>
       </div>
 
-      {player.team === "offense" && (
+      {player.team === "offense" && !player.is_handler && (
         <div>
-          <div className="text-xs uppercase tracking-wider text-slate-400 mb-1">
-            Running direction
+          <div className="eyebrow mb-2">Cut</div>
+          <div className="flex items-center gap-4">
+            <div className="grid grid-cols-3 gap-1">
+              {COMPASS.map((d, i) => {
+                const on = d ? current === d : player.direction === null;
+                return (
+                  <button
+                    key={i}
+                    title={d ? d.label : "Stand still"}
+                    aria-label={d ? d.label : "Stand still"}
+                    onClick={() => onChange({ ...player, direction: d ? d.rad : null })}
+                    className={`flex h-[2.3rem] w-[2.3rem] items-center justify-center rounded-md border text-[1.1rem] transition-colors ${
+                      on
+                        ? "border-volt bg-volt text-ink-950"
+                        : "border-ink-600 bg-ink-850 text-muted hover:border-ink-500 hover:text-chalk"
+                    }`}
+                  >
+                    {d ? d.arrow : "●"}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[0.85rem] leading-snug text-chalk/90">{dirLabel}</p>
           </div>
-          <div className="grid grid-cols-2 gap-1">
-            {DIRS.map((d) => (
-              <button
-                key={d.label}
-                onClick={() => onChange({ ...player, direction: d.rad })}
-                className={`text-left rounded px-2 py-1 text-xs ring-1 ring-slate-700 hover:bg-slate-800 ${
-                  player.direction !== null &&
-                  Math.abs(player.direction - d.rad) < 0.01
-                    ? "bg-slate-700 text-white"
-                    : "text-slate-300"
-                }`}
-              >
-                {d.label}
-              </button>
-            ))}
-          </div>
-          <button
-            onClick={() => onChange({ ...player, direction: null })}
-            className="mt-2 text-xs text-slate-400 hover:text-slate-200"
-          >
-            stand still
-          </button>
         </div>
       )}
 
       {player.team === "offense" && !player.is_handler && (
         <button
           onClick={() => onMakeHandler(player.id)}
-          className="w-full rounded bg-yellow-400 px-3 py-2 text-sm font-semibold text-slate-900 hover:bg-yellow-300"
+          className="w-full rounded-lg bg-handler px-3 py-2 font-display text-[1rem] font-bold uppercase tracking-wide text-ink-950 hover:brightness-110"
         >
-          Mark as handler (holds disc)
+          Give them the disc
         </button>
       )}
-    </div>
+    </section>
   );
 }

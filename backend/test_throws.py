@@ -56,8 +56,10 @@ class ThrowsThatShouldFail(unittest.TestCase):
         self.assertEqual(result.outcome, "incomplete")
         self.assertIn("can't reach it", result.outcome_detail)
 
-    def test_defender_in_the_lane_stops_the_throw(self):
-        result = throw_to(offense("R", 40), [defender("D", 30)])
+    def test_defender_in_front_of_a_still_receiver_stops_the_throw(self):
+        # A defender 2 m in front of a receiver who isn't moving gets there
+        # first. (A defender far out in the lane can be curved around.)
+        result = throw_to(offense("R", 40, direction=None), [defender("D", 38)])
         self.assertIn(result.outcome, ("interception", "block"))
 
 
@@ -107,9 +109,36 @@ class StallCount(unittest.TestCase):
         )
 
 
+class AiPicksSafeGain(unittest.TestCase):
+    @staticmethod
+    def option(p, gain):
+        return sim.ThrowOption(
+            receiver_id=f"{p}-{gain}", catch_x=0.0, catch_y=0.0, flight_time=0.0,
+            receiver_arrival=0.0, defender_arrival=0.0, defender_id=None,
+            catch_probability=p, yards_gained=gain, expected_value=0.0,
+        )
+
+    def best(self, options, stall=0.0):
+        return max(options, key=lambda o: sim.throw_preference(o, stall))
+
+    def test_most_ground_among_safe_throws(self):
+        dump, swing, huck = self.option(0.95, 3), self.option(0.80, 20), self.option(0.58, 55)
+        self.assertIs(self.best([dump, swing, huck]), swing)
+
+    def test_most_likely_when_nothing_is_safe(self):
+        a, b = self.option(0.70, 10), self.option(0.55, 40)
+        self.assertIs(self.best([a, b]), a)
+
+    def test_late_in_the_stall_the_surest_throw(self):
+        dump, swing = self.option(0.95, 3), self.option(0.80, 20)
+        self.assertIs(self.best([dump, swing], stall=sim.AI_URGENT_STALL), dump)
+
+
 class Callahan(unittest.TestCase):
     def test_interception_in_own_end_zone_is_a_callahan(self):
-        result = throw_now(offense("R", 25), [defender("D", 12)], handler_x=5)
+        # The receiver stands still, so the throw goes straight through the
+        # defender (a moving one could be led around them).
+        result = throw_now(offense("R", 25, direction=None), [defender("D", 12)], handler_x=5)
         self.assertEqual(result.outcome, "callahan")
 
     def test_interception_in_attacking_end_zone_is_not(self):
@@ -232,6 +261,62 @@ class ZoneAreas(unittest.TestCase):
         self.assertNotEqual(wing, deep)
         self.assertGreater(self.result.chosen.catch_x, self.hx + sim.ZONE_SHALLOW)
         self.assertEqual(self.result.chosen.defender_id, deep)
+
+
+class DefendersDontKnowThePlay(unittest.TestCase):
+    def setUp(self):
+        self.flight = sim.find_catch_point(
+            offense("H", 20, handler=True), offense("R", 45, direction=None),
+            sim.PLAYER_SPEED, sim.ThrowType.backhand,
+        )
+
+    def intercepts(self, d, reaction):
+        return sim._defender_intercept(d, self.flight[4], 0.02, sim.PLAYER_SPEED, reaction=reaction)
+
+    def test_reading_the_throw_costs_time(self):
+        # 2.6 m off the lane: in time if they knew the throw was coming, too
+        # late if they first have to read where it's going.
+        d = defender("D", 40, MID_Y + 2.6)
+        self.assertIsNotNone(self.intercepts(d, sim.REACTION_DELAY))
+        self.assertIsNone(self.intercepts(d, sim.READ_DELAY))
+
+    def test_disc_within_a_lunge_needs_no_reading(self):
+        x, y, _ = self.flight[4][len(self.flight[4]) // 2]
+        self.assertIsNotNone(self.intercepts(defender("D", x, y + 1.5), sim.READ_DELAY))
+
+
+class HuckIntoSpace(unittest.TestCase):
+    # Back of the stack takes off deep as the thrower hucks it.
+    def huck(self, defender_x, mark=False):
+        players = [offense("H", 30, handler=True), offense("R", 55),
+                   defender("DR", defender_x, MID_Y + 1.5)]
+        if mark:
+            players.append(defender("M", 31.5, MID_Y + 1.5))
+        return sim.simulate(sim.SimulateRequest(players=players, mode="user", target_id="R"))
+
+    def test_back_of_the_stack_scores_on_a_huck(self):
+        result = self.huck(defender_x=53)
+        self.assertEqual(result.outcome, "catch")
+        self.assertTrue(result.chosen.into_space)
+        self.assertGreaterEqual(result.chosen.catch_x, sim.OFF_ENDZONE_X)
+
+    def test_cutter_ahead_of_their_defender_has_them_beat(self):
+        ahead = self.huck(defender_x=53).chosen
+        self.assertTrue(ahead.defender_beat)
+        self.assertGreaterEqual(ahead.catch_probability, sim.BEAT_MIN_P)
+        behind = self.huck(defender_x=56.5).chosen
+        self.assertFalse(behind.defender_beat)
+        self.assertLess(behind.catch_probability, sim.BEAT_MIN_P)
+
+    def test_a_contested_huck_over_half_is_caught(self):
+        # The defender starts deeper, so it's contested (~57%), but anything at
+        # CATCH_P (50%) or more counts as a completion.
+        result = self.huck(defender_x=56.5)
+        self.assertGreaterEqual(result.chosen.catch_probability, sim.CATCH_P)
+        self.assertEqual(result.outcome, "catch")
+
+    def test_the_mark_does_not_pick_off_the_huck(self):
+        self.assertEqual(self.huck(defender_x=53, mark=True).outcome, "catch")
 
 
 if __name__ == "__main__":
