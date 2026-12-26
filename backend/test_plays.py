@@ -4,7 +4,9 @@ Each test talks to the app over HTTP (FastAPI's TestClient) and uses its own
 empty in-memory database, so your real throwsim.db is never touched.
 """
 
+import os
 import unittest
+import unittest.mock
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -87,6 +89,31 @@ class SavedPlays(unittest.TestCase):
         plays = self.client.get("/api/plays").json()
         self.assertEqual(len(plays), main.RECENT_PLAYS)
         self.assertEqual(plays[0]["name"], f"play {main.RECENT_PLAYS + 4}")
+
+
+class Settings(unittest.TestCase):
+    """Settings that come from environment variables when it runs online."""
+
+    def url_with(self, value):
+        with unittest.mock.patch.dict(os.environ, {"DATABASE_URL": value}):
+            return db.database_url()
+
+    def test_no_database_url_means_the_local_sqlite_file(self):
+        self.assertEqual(self.url_with(""), f"sqlite:///{db.DB_PATH}")
+
+    def test_postgres_urls_use_the_psycopg_driver(self):
+        for scheme in ("postgres://", "postgresql://"):
+            self.assertEqual(
+                self.url_with(scheme + "me:pw@host/db?sslmode=require"),
+                "postgresql+psycopg://me:pw@host/db?sslmode=require",
+            )
+
+    def test_only_allowed_websites_may_call_the_api(self):
+        client = TestClient(main.app)
+        allowed = client.get("/api/health", headers={"Origin": "http://localhost:5173"})
+        self.assertEqual(allowed.headers.get("access-control-allow-origin"), "http://localhost:5173")
+        other = client.get("/api/health", headers={"Origin": "https://example.com"})
+        self.assertNotIn("access-control-allow-origin", other.headers)
 
 
 if __name__ == "__main__":
