@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import secrets
 from datetime import datetime
 from enum import Enum
@@ -1100,9 +1101,19 @@ def evaluate_throw(
 # ---------------------------------------------------------------------------
 app = FastAPI(title="Ultimate Frisbee Simulator", version="0.1.0")
 
+# Which websites may call this API from the browser (CORS). Online, set
+# ALLOWED_ORIGINS to the frontend's address (comma-separated for several);
+# locally it allows the Vite dev and preview servers.
+LOCAL_ORIGINS = "http://localhost:5173,http://localhost:5174,http://localhost:4173"
+ALLOWED_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in os.environ.get("ALLOWED_ORIGINS", LOCAL_ORIGINS).split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
