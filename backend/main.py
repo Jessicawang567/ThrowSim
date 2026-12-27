@@ -1233,6 +1233,20 @@ def players_at_release(
     return off_rel, def_rel
 
 
+def throw_name(throw_type: str) -> str:
+    """A throw as people say it: "backhand_io" -> "inside-out backhand"."""
+    for suffix, words in (("_io", "inside-out"), ("_oi", "outside-in")):
+        if throw_type.endswith(suffix):
+            return f"{words} {throw_type[: -len(suffix)]}"
+    return throw_type
+
+
+def a_throw(throw_type: str) -> str:
+    """The throw with "a" or "an": "an inside-out backhand", "a flick"."""
+    name = throw_name(throw_type)
+    return ("an " if name[0] in "aeiou" else "a ") + name
+
+
 @app.post("/api/simulate", response_model=SimulateResponse)
 def simulate(req: SimulateRequest) -> SimulateResponse:
     players = req.players
@@ -1464,51 +1478,51 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
     if outcome == "catch" and chosen.defender_beat:
         detail = (
             f"{chosen.receiver_id} has {chosen.defender_id} beat and catches at "
-            f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m on a {chosen.throw_type}."
+            f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m on {a_throw(chosen.throw_type)}."
         )
         if chosen.catch_x >= OFF_ENDZONE_X:
             detail += " GOAL."
     elif outcome == "catch":
         detail = (
             f"{chosen.receiver_id} catches at ({chosen.catch_x:.1f}, "
-            f"{chosen.catch_y:.1f}) m on a {chosen.throw_type}. "
+            f"{chosen.catch_y:.1f}) m on {a_throw(chosen.throw_type)}. "
             f"Margin over defender: {margin:+.2f}s."
         )
         if chosen.catch_x >= OFF_ENDZONE_X:
             detail += " GOAL."
     elif outcome == "incomplete" and chosen.catch_probability < 0.35:
         detail = (
-            f"{chosen.throw_type.capitalize()} falls incomplete near "
+            f"{throw_name(chosen.throw_type).capitalize()} falls incomplete near "
             f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m - "
             f"{chosen.receiver_id} can't reach it."
         )
     elif outcome == "incomplete":
         detail = (
-            f"Contested {chosen.throw_type} at ({chosen.catch_x:.1f}, "
+            f"Contested {throw_name(chosen.throw_type)} at ({chosen.catch_x:.1f}, "
             f"{chosen.catch_y:.1f}) m. Margin {margin:+.2f}s — likely 50-50."
         )
     elif outcome == "block":
         defender_label = chosen.defender_id or "defense"
         detail = (
-            f"{defender_label} gets the D on the {chosen.throw_type} at "
+            f"{defender_label} gets the D on the {throw_name(chosen.throw_type)} at "
             f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m "
             f"(arrives {-margin:.2f}s ahead)."
         )
     elif outcome == "out_of_bounds":
         detail = (
-            f"{chosen.throw_type.capitalize()} sails out of bounds at "
+            f"{throw_name(chosen.throw_type).capitalize()} sails out of bounds at "
             f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m — turnover."
         )
     elif outcome == "interception":
         defender_label = chosen.defender_id or "defense"
         detail = (
-            f"Interception by the defense on the {chosen.throw_type} at "
+            f"Interception by the defense on the {throw_name(chosen.throw_type)} at "
             f"({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m "
             f"(disc reaches there in {chosen.flight_time:.2f}s)."
         )
     elif outcome == "callahan":
         detail = (
-            f"CALLAHAN! Defender catches the {chosen.throw_type} in the "
+            f"CALLAHAN! Defender catches the {throw_name(chosen.throw_type)} in the "
             f"offense's own end zone at ({chosen.catch_x:.1f}, {chosen.catch_y:.1f}) m."
         )
     else:
@@ -1530,9 +1544,16 @@ def simulate(req: SimulateRequest) -> SimulateResponse:
         if o.direction is None or o.is_handler:
             rec_pos[o.id] = [o.x, o.y]
         else:
+            # A cut lasts CUT_DURATION from its start, then the cutter pulls up.
+            # The receiver keeps running onto the disc; everyone else only runs
+            # what is left of their cut (nothing if it ended before the throw).
+            run = t
+            if o.id != chosen.receiver_id:
+                still_cutting = o.head_start > 0.0 or chosen.release_delay <= 0.0
+                run = min(t, max(0.0, CUT_DURATION - chosen.release_delay)) if still_cutting else 0.0
             nx, ny = receiver_position_at(
                 o.x, o.y, math.cos(o.direction), math.sin(o.direction),
-                t, req.player_speed, getattr(o, "accel", DEFAULT_ACCEL), o.head_start,
+                run, req.player_speed, getattr(o, "accel", DEFAULT_ACCEL), o.head_start,
             )
             nx, ny = clamp_to_field(nx, ny)
             rec_pos[o.id] = [nx, ny]
