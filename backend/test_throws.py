@@ -1,5 +1,6 @@
 """Throw tests. Run from this folder with: python -m unittest"""
 
+import math
 import unittest
 
 import main as sim
@@ -314,6 +315,17 @@ class HuckIntoSpace(unittest.TestCase):
         result = self.huck(defender_x=56.5)
         self.assertGreaterEqual(result.chosen.catch_probability, sim.CATCH_P)
         self.assertEqual(result.outcome, "catch")
+
+    def test_other_cutters_stop_when_their_cut_ends(self):
+        # A long huck takes ~4 s, but a cut lasts CUT_DURATION; a cutter who
+        # isn't thrown to pulls up instead of running on for the whole flight.
+        players = [offense("H", 30, handler=True), offense("R", 55),
+                   defender("DR", 53, MID_Y + 1.5), offense("U", 40, direction=math.pi / 2)]
+        result = sim.simulate(sim.SimulateRequest(players=players, mode="user", target_id="R"))
+        self.assertGreater(result.chosen.flight_time, 3.0)
+        _, uy = result.receiver_predicted_positions["U"]
+        longest_cut = sim.distance_covered(sim.CUT_DURATION, sim.PLAYER_SPEED, sim.DEFAULT_ACCEL)
+        self.assertLessEqual(uy - MID_Y, longest_cut + 1e-6)
 
     def test_the_mark_does_not_pick_off_the_huck(self):
         self.assertEqual(self.huck(defender_x=53, mark=True).outcome, "catch")

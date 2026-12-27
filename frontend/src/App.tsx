@@ -326,7 +326,9 @@ export default function App() {
           </p>
         </section>
 
-        <aside className="flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
+        {/* Cards keep their natural height ([&>*]:shrink-0); the panel scrolls instead
+            of squashing them when they don't all fit. */}
+        <aside className="flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto lg:pr-1 [&>*]:shrink-0">
           <ResultPanel
             loading={loading}
             error={error}
