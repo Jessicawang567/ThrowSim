@@ -1,257 +1,163 @@
-# Ultimate Frisbee Stack Simulator
+# ThrowSim
 
-A top-down **7-on-7 ultimate frisbee** simulator that predicts the outcome of a
-throw before it happens. Set up your stack, point your cutters, pick a handler,
-and hit **Simulate** — the app computes who can catch the disc, accounting for
-each defender chasing the predicted catch point during the disc's flight.
+**An ultimate frisbee play simulator.** Line up a stack, give your cutters their cuts, and watch the play run: the thrower holds while the cuts develop, picks a throw, and the disc flies with real lift, drag and curve while every defender races to stop it.
 
-It's a coaching / tactics sandbox: experiment with formations, throwing forces,
-defensive schemes, and wind, and see how the geometry changes who gets open.
+**[Try it live → throwsim.onrender.com](https://throwsim.onrender.com)**
+<sub>Free hosting: if nobody has used it for a while, the first simulation can take up to a minute while the server wakes up.</sub>
 
----
-<img width="1456" height="653" alt="image" src="https://github.com/user-attachments/assets/1d9b0d4b-61bf-4172-9fa1-2279b38f9307" />
----
-
-## What it does
-
-- **Static catch prediction with motion.** Every offensive player sprints along
-  the direction you give them; their defender anticipates the catch point and
-  races there at full speed. The simulator solves the "lead pass" geometry to
-  decide whether the throw is caught or blocked.
-- **Two play modes:**
-  - **AI picks throw** — the engine evaluates every receiver and chooses the
-    throw with the best expected value (an EPV-style trade-off between yards
-    gained and the risk of a turnover).
-  - **User picks target** — you click the receiver you want to throw to and see
-    whether it works.
-- **Tunable scenario:** defensive scheme (man / zone / cup), marking force
-  (none / flick / backhand), stall count, and 3-axis wind (tailwind/headwind,
-  crosswind, vertical).
-- **Interactive field:** drag any player to reposition; shift-drag an offensive
-  player to set their cutting direction; ghost markers show predicted positions
-  at the moment the disc arrives.
+![A huck in flight: the back of the stack sprints deep past their defender while the result panel ranks every throw](docs/screenshots/huck-in-flight.png)
 
 ---
 
-## Requirements
+## What you can do
 
-| Tool | Version | Notes |
-|------|---------|-------|
-| **Python** | 3.10 or newer | Runs the backend (FastAPI + uvicorn). |
-| **Node.js** | 18 or newer | Runs the frontend (Vite + React). |
-| **npm** | bundled with Node | Installs frontend dependencies. |
+- **Set up any play.** Drag the 14 players anywhere, pick the handler, and shift-drag a cutter to aim their cut.
+- **Choose the situation.** Man or zone defense, the mark's force (flick, backhand or none), the stall count, and wind in three directions.
+- **Let the AI throw, or pick the target yourself.** The AI looks at every receiver, every release and how long to hold the disc, then takes the throw that gains the most ground among the safe ones.
+- **Watch it play out.** A "DISC IN" banner, a live stall count that turns amber, orange then red at 8, 9 and 10, cuts and disc flight animated in real time, and confetti for a goal.
+- **Read the result.** Every throw gets a completion rating (Excellent, Good, Contested, 50-50 or Incomplete) with its catch chance, the yards it gains, and how long the thrower held it.
+- **Continue the possession.** After a catch, press **Next play** and the catcher becomes the new thrower, with everyone where the last play left them.
+- **Save and share plays.** Name a play to get a link like `throwsim.onrender.com/?play=k3x9qa` that opens the same setup on any device.
 
-No API keys, accounts, databases, or internet connection are required at
-runtime — the simulator is fully self-contained.
+| Setting up a play | The finished play |
+|---|---|
+| ![Setup: a vertical stack with cut arrows](docs/screenshots/setup.png) | ![Goal: the huck is caught in the end zone, with confetti](docs/screenshots/goal.png) |
+
+<img src="docs/screenshots/phone.png" alt="ThrowSim on a phone" width="260" align="right">
+
+It also works on a phone: the layout stacks, the field shrinks to fit, and players can be dragged by touch.
+
+<br clear="right">
 
 ---
 
-## Quick start
+## How the simulation works
 
-The project ships a one-command launcher that starts **both** servers:
+The interesting part is in [`backend/main.py`](backend/main.py). Everything is computed from physics and simple rules; nothing is random, so the same setup always gives the same result.
 
-```bash
-./run.sh
+**The disc really flies.** Each throw is simulated step by step with aerodynamic lift and drag (they depend on the disc's angle of attack), the curve from the bank angle, and the wind. Flicks, backhands, inside-out and outside-in releases, hammers and scoobers each have their own launch settings. To hit a target, the simulator searches for the release speed and angle that land the disc there, rejecting throws that would skim the grass on the way.
+
+**Players accelerate like athletes.** Everyone starts from standing, accelerates to a world-class sprint (7.5 m/s), and a cut lasts 2 seconds before the cutter pulls up. The thrower can hold the disc while the cuts develop. Holding longer can open a cutter up, but it costs stall count.
+
+**Defenders don't know the play.** A defender guarding the receiver reacts in 0.15 s. Everyone else needs 0.5 s to read where the throw is going, unless it comes within a lunge of them. That is why the mark can't intercept a huck that goes over their head.
+
+**Leading a cutter into space.** On long throws the AI can throw a floaty disc ahead of the cutter for them to run onto, like a real huck to the back of the stack.
+
+**Beating your defender.** A cutter who starts ahead of their defender along the line of the cut has them beat. If the throw leads them, they catch it at least 90% of the time.
+
+**Catch chance and outcome.** Each throw's catch chance comes from who gets to the disc first and by how much. At 50% or more the throw is caught, between 35% and 50% it falls incomplete, and below that the defense gets a block. Interceptions, throws out of bounds and Callahans (an interception in your own end zone) are also detected.
+
+**How the AI chooses.** Among throws with at least a 75% catch chance, it takes the one that gains the most ground. If none is that safe, it takes the most likely throw. From stall 8 on, it just takes the surest throw.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    B["Browser<br/>React + TypeScript"] -- "POST /api/simulate<br/>/api/plays" --> A["FastAPI backend<br/>physics engine"]
+    A -- "SQLAlchemy" --> D[("PostgreSQL<br/>saved plays")]
 ```
 
-Then open **http://localhost:5173** in your browser. Press `Ctrl+C` in the
-terminal to stop everything.
+| Part | What it is | Where it runs |
+|---|---|---|
+| Frontend | React 18, TypeScript, Vite, Tailwind CSS; the field is drawn in SVG | Render static site |
+| Backend | Python, FastAPI, Pydantic; the physics engine and the API | Render web service |
+| Database | PostgreSQL through SQLAlchemy 2.0 (a local SQLite file in development) | Neon |
 
-> The launcher creates a Python virtual environment, installs backend
-> dependencies, installs frontend dependencies (first run only), then starts the
-> backend on port 8000 and the frontend on port 5173.
+Settings come from environment variables, so the same code runs locally and online:
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `DATABASE_URL` | backend | Database connection. When it's not set, a local SQLite file `backend/throwsim.db` is used. |
+| `ALLOWED_ORIGINS` | backend | Which websites may call the API (CORS), comma-separated. Defaults to the local Vite servers. |
+| `VITE_API_BASE` | frontend, at build time | The backend's address. Defaults to `http://localhost:8000`. |
+
+Every push to `main` redeploys both the frontend and the backend.
 
 ---
 
-## Manual setup (step by step)
+## Run it locally
 
-Use this if you want to run the two halves separately, or if `run.sh` doesn't
-fit your environment.
+You need **Python 3.10+** and **Node.js 18+**. No accounts or keys are needed; locally, plays are saved in a SQLite file.
 
-### 1. Start the backend (API server)
+**1. Backend** (in one terminal):
 
 ```bash
 cd backend
-
-# Create and activate a virtual environment (recommended)
-python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-
-# Install dependencies
+python -m venv .venv
+.venv\Scripts\activate            # macOS / Linux: source .venv/bin/activate
 pip install -r requirements.txt
-
-# Run the API (serves on http://localhost:8000)
-python main.py
+python main.py                    # API on http://localhost:8000
 ```
 
-Leave this terminal running. Verify it's up by opening
-**http://localhost:8000/api/health** — you should see `{"status":"ok"}`.
-Interactive API docs are at **http://localhost:8000/docs**.
+Check it at http://localhost:8000/api/health. The interactive API docs are at http://localhost:8000/docs.
 
-### 2. Start the frontend (web UI)
-
-Open a **second** terminal:
+**2. Frontend** (in a second terminal):
 
 ```bash
 cd frontend
-
-# Install dependencies (first run only)
 npm install
-
-# Start the dev server (serves on http://localhost:5173)
-npm run dev
+npm run dev                       # app on http://localhost:5173
 ```
 
-### 3. Open the app
-
-Go to **http://localhost:5173**. The page talks to the backend automatically.
+Then open **http://localhost:5173**. On macOS, Linux or Git Bash, `./run.sh` starts both at once.
 
 ---
 
-## Configuration
-
-### Changing the backend URL / port
-
-The frontend defaults to `http://localhost:8000`. If you run the backend on a
-different host or port (for example because port 8000 is already in use), point
-the frontend at it with the `VITE_API_BASE` environment variable:
+## Tests
 
 ```bash
-# terminal 1 — backend on an alternate port
-cd backend && source .venv/bin/activate
-python -c "import uvicorn; uvicorn.run('main:app', host='127.0.0.1', port=8008)"
-
-# terminal 2 — tell the frontend where the backend is
-cd frontend
-VITE_API_BASE=http://localhost:8008 npm run dev
+cd backend
+pip install -r requirements-dev.txt
+python -m unittest
 ```
 
-CORS is enabled on the backend, so the browser can call it from the Vite dev
-server without extra setup.
-
-### Building for production
-
-```bash
-cd frontend
-npm run build      # outputs static files to frontend/dist/
-npm run preview    # optional: serve the built files locally
-```
-
-Serve `frontend/dist/` with any static host, and run the backend (
-`python backend/main.py`) wherever it can be reached. Set `VITE_API_BASE` at
-build time to the backend's public URL.
+There are **38 tests**. Most check the physics: Callahans, the force, zone defense, defenders reading the throw, hucks into space, the beat rule and how the AI chooses. The rest check the saved-play API and the settings. The API tests run against a throwaway in-memory database, so they never touch real data.
 
 ---
 
-## Using the simulator
+## API
 
-| Control | What it does |
-|---------|--------------|
-| **Drag a player** | Reposition any player on the field. |
-| **Shift-drag an offensive player** | Set that player's cutting (running) direction. |
-| **Click a non-handler offensive player** | In *User picks target* mode, choose them as the throw target. |
-| **D scheme** (man / zone / cup) | Defensive coverage style. |
-| **Force** (none / flick / backhand) | Which way the mark forces the handler to throw. |
-| **Stall** | Stall count, which influences throw urgency. |
-| **Wind sliders** | Tailwind/headwind, crosswind, and vertical wind (m/s). **Calm** resets them. |
-| **AI picks throw** | Engine selects the highest-value throw. |
-| **User picks target** | You choose the receiver. |
-| **Simulate** | Run the prediction. |
-| **Reset** | Restore the default stack. |
+| Method and path | What it does |
+|---|---|
+| `GET /api/health` | Returns `{"status": "ok"}` when the server is up. |
+| `GET /api/field` | Field size and end zones (100 m × 37 m, end zones 18 m deep). |
+| `POST /api/simulate` | Runs a play. The body has the players, `mode` (`"ai"` or `"user"`), `target_id`, `scheme` (`"man"` or `"cup"`, shown as Zone), `force`, `wind` and `stall_count`. It returns the chosen throw, the outcome, every option and where everyone ends up. |
+| `POST /api/plays` | Saves a play (`name` and `data`) and returns it with its new 6-character `id`. |
+| `GET /api/plays/{id}` | Loads one saved play, or returns 404. |
+| `GET /api/plays` | Lists the 20 newest saved plays, without their setups. |
 
-After simulating, the right-hand panel shows the chosen throw, the predicted
-catch point, the margin over the nearest defender, and a ranked list of **all**
-evaluated options with catch probability, yardage gained, expected value, and
-disc flight time.
-
----
-
-## How it works
-
-The field is 100 m × 37 m, with end zones at `x ∈ [0, 18]` (defensive) and
-`x ∈ [82, 100]` (offensive). The simulation:
-
-1. Moves each offensive player along their assigned direction at a world-class
-   sprint speed (~7.5 m/s).
-2. Assumes each defender man-marks the nearest opponent and runs at full speed
-   toward the receiver's **predicted** catch location from the moment of release.
-3. Solves the lead-pass equation `t = distance(handler, lead_point(t)) / disc_speed`
-   to find where and when the disc and receiver meet.
-4. Gives the defender that same flight time `t`; if they reach the catch point
-   first (within a small "play on the disc" radius), it's a block — otherwise the
-   receiver catches.
-5. In AI mode, scores every legal throw by expected gain toward the end zone with
-   a risk penalty for low catch probability, and picks the best one.
-
----
-
-## API reference
-
-The backend exposes a small JSON API (base URL `http://localhost:8000`):
-
-| Method & path | Description |
-|---------------|-------------|
-| `GET /api/health` | Liveness check → `{"status":"ok"}`. |
-| `GET /api/field` | Field dimensions → `{"length":100.0,"width":37.0,"off_endzone_x":82.0,"def_endzone_x":18.0}`. |
-| `POST /api/simulate` | Run a prediction. |
-
-**`POST /api/simulate`** request body:
-
-```jsonc
-{
-  "players":    [ /* 14 players: id, team, x, y, direction, is_handler */ ],
-  "mode":       "ai",          // "ai" | "user"
-  "target_id":  null,          // required in "user" mode
-  "scheme":     "man",         // "man" | "zone" | "cup"
-  "wind":       { "vx": 0, "vy": 0, "vz": 0 },
-  "force":      "none",        // "none" | "flick" | "backhand"
-  "stall_count": 0
-}
-```
-
-The response contains the chosen throw, predicted catch point, defender margin,
-and the per-receiver evaluation breakdown. See the live schema at
-**http://localhost:8000/docs**.
+The full schema is at `/docs` on a running backend.
 
 ---
 
 ## Project structure
 
 ```
-frisbee-stack-sim/
-├── run.sh                 # one-command launcher (backend + frontend)
+ThrowSim/
 ├── backend/
-│   ├── main.py            # FastAPI app + the entire simulation engine
-│   └── requirements.txt   # fastapi, uvicorn, pydantic
-└── frontend/
-    ├── index.html
-    ├── package.json       # Vite + React + TypeScript + Tailwind
-    └── src/
-        ├── App.tsx        # main UI
-        ├── api.ts         # backend client (honors VITE_API_BASE)
-        ├── components/    # field, controls, results panel
-        ├── presets.ts     # default stack / formations
-        └── types.ts       # shared TypeScript types
+│   ├── main.py              # FastAPI app and the simulation engine
+│   ├── db.py                # database connection and the Play table
+│   ├── test_throws.py       # physics tests
+│   ├── test_plays.py        # saved-play API and settings tests
+│   ├── requirements.txt     # what the app needs
+│   └── requirements-dev.txt # plus what the tests need
+├── frontend/
+│   └── src/
+│       ├── App.tsx          # layout, controls and app state
+│       ├── api.ts           # calls to the backend
+│       ├── components/      # the field, result panel, player inspector, saved plays
+│       └── types.ts         # shared types
+├── docs/screenshots/        # images for this README
+└── run.sh                   # start both servers (macOS / Linux / Git Bash)
 ```
 
 ---
 
-## Troubleshooting
+## Known limits
 
-- **"Port 8000 is already in use."** Another app is on 8000. Run the backend on a
-  free port and set `VITE_API_BASE` (see [Configuration](#configuration)).
-- **UI loads but Simulate fails / "Simulation failed".** The backend isn't
-  reachable. Confirm `http://localhost:8000/api/health` returns `{"status":"ok"}`
-  and that `VITE_API_BASE` matches the backend's actual address.
-- **Blank page or build errors.** Make sure you're on Node 18+ (`node --version`)
-  and re-run `npm install` in `frontend/`.
-- **`python: command not found`.** Use `python3`, and confirm you're on Python
-  3.10+ (`python3 --version`).
-
----
-
-## Tech stack
-
-- **Backend:** Python, FastAPI, Uvicorn, Pydantic — pure-Python geometry/physics,
-  no external services.
-- **Frontend:** React 18, TypeScript, Vite 5, Tailwind CSS, lucide-react icons.
+- **Hucks fly flatter than real ones.** The flight model keeps long throws at about 2–3 m peak height; real hucks often go 5–10 m up.
+- **One zone.** "Zone" is a cup-based zone; other zones (such as a 1-3-3) aren't modelled.
+- **No randomness.** A 60% throw is always caught; a real one fails 4 times in 10. This keeps results repeatable, but it means the outcome follows the catch chance exactly.
+- **Free hosting sleeps.** The backend sleeps after about 15 minutes without visits, so the first request after that is slow.
