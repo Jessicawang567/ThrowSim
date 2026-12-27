@@ -450,28 +450,32 @@ export function FieldCanvas(props: Props) {
 
       {done && goal && playKey !== null && <Confetti key={playKey} seed={playKey} />}
 
-      {/* When the play is over: what happened, and the next play after a catch. */}
+      {/* When the play is over: what happened, and the next play after a catch.
+          On a phone the field is short, so the card shrinks to one small line
+          (the rating is in the result panel just below). */}
       {done && result?.chosen && (
-        <div className="absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
-          <div className="animate-pop-in flex flex-wrap items-center justify-center gap-3 rounded-xl border border-ink-600 bg-ink-900/90 px-4 py-2 shadow-2xl backdrop-blur">
+        <div className="absolute inset-x-0 bottom-1.5 z-20 flex justify-center px-1.5 sm:bottom-4 sm:px-4">
+          <div className="animate-pop-in flex items-center justify-center gap-2 rounded-lg border border-ink-600 bg-ink-900/90 px-2.5 py-0.5 shadow-2xl backdrop-blur sm:flex-wrap sm:gap-3 sm:rounded-xl sm:px-4 sm:py-2">
             <span
-              className={`font-display text-[1.6rem] font-extrabold uppercase italic tracking-wide ${
+              className={`font-display text-[1.05rem] font-extrabold uppercase italic tracking-wide sm:text-[1.6rem] ${
                 caught ? "text-volt" : "text-coral"
               }`}
             >
               {goal ? "Goal!" : OUTCOME_TEXT[result.outcome] ?? result.outcome}
             </span>
-            <span className="h-8 w-px bg-ink-600" aria-hidden />
-            <CompletionRating p={result.chosen.catch_probability} size="sm" />
+            <span className="hidden h-8 w-px bg-ink-600 sm:block" aria-hidden />
+            <div className="hidden sm:block">
+              <CompletionRating p={result.chosen.catch_probability} size="sm" />
+            </div>
             {caught && !goal && (
               <button
                 onClick={() => onNextPlay(ends, result.chosen!.receiver_id)}
-                className="flex items-center gap-1.5 rounded-lg bg-volt px-4 py-1.5 font-display text-[1.05rem] font-bold uppercase tracking-wide text-ink-950 hover:bg-volt-300"
+                className="flex items-center gap-1.5 rounded-md bg-volt px-2.5 py-0.5 font-display text-[0.85rem] font-bold uppercase tracking-wide text-ink-950 hover:bg-volt-300 sm:rounded-lg sm:px-4 sm:py-1.5 sm:text-[1.05rem]"
               >
                 Next play →
               </button>
             )}
-            {goal && <span className="text-sm text-muted">Point over. Reset to line up again.</span>}
+            {goal && <span className="hidden text-sm text-muted sm:inline">Point over. Reset to line up again.</span>}
           </div>
         </div>
       )}
