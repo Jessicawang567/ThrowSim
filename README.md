@@ -5,7 +5,7 @@
 **[Try it live → throwsim.onrender.com](https://throwsim.onrender.com)**
 <sub>Free hosting: if nobody has used it for a while, the first simulation can take up to a minute while the server wakes up.</sub>
 
-![A huck in flight: the back of the stack sprints deep past their defender while the result panel ranks every throw](docs/screenshots/huck-in-flight.png)
+![A play running: the DISC IN banner, every cutter makes a cut, the deep cutter beats their defender, the huck is caught in the end zone and confetti falls](docs/screenshots/huck.gif)
 
 ---
 
@@ -21,7 +21,7 @@
 
 | Setting up a play | The finished play |
 |---|---|
-| ![Setup: a vertical stack with cut arrows](docs/screenshots/setup.png) | ![Goal: the huck is caught in the end zone, with confetti](docs/screenshots/goal.png) |
+| ![Setup: the offense spread across the field, each cutter with a cut arrow](docs/screenshots/setup.png) | ![Goal: the huck is caught in the end zone, with confetti](docs/screenshots/goal.png) |
 
 <img src="docs/screenshots/phone.png" alt="ThrowSim on a phone" width="260" align="right">
 
@@ -32,6 +32,8 @@ It also works on a phone: the layout stacks, the field shrinks to fit, and playe
 ---
 
 ## How the simulation works
+
+![A huck in flight: the deep cutter has beaten their defender while the result panel ranks every throw](docs/screenshots/huck-in-flight.png)
 
 The interesting part is in [`backend/main.py`](backend/main.py). Everything is computed from physics and simple rules; nothing is random, so the same setup always gives the same result.
 
